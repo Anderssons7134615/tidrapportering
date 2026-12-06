@@ -7,7 +7,7 @@
 .workspace-inspector { display:none; }
 .workspace-has-selection .workspace-master { display:none; }
 .workspace-has-selection .workspace-inspector { display:flex; flex-direction:column; gap:16px; }
-.workspace-project-row { display:flex; align-items:center; min-height:84px; gap:12px; padding:14px 10px; border-bottom:1px solid var(--color-border); font-size:14px; }
+.workspace-project-row { display:flex; align-items:center; min-height:68px; gap:12px; padding:10px; border-bottom:1px solid var(--color-border); font-size:14px; }
 .workspace-project-row:hover { background:var(--color-bg); }
 .workspace-project-selected { background:#f0f5fd; }
 .workspace-row-meta { display:none; flex-direction:column; gap:6px; align-items:flex-end; }

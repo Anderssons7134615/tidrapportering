@@ -726,3 +726,15 @@ test('board: Ångra is disabled after an edit in text mode so it cannot discard 
   fireEvent.change(view.getByLabelText('Behöver lösas'), { target: { value: 'Ny fråga' } });
   assert.equal(undo.disabled, true);
 });
+
+test('admin editing puts the two-week board before personal planning and section shortcuts', async () => {
+  const {view} = setup();
+  fireEvent.click(await view.findByRole('button', {name:'Redigera planering'}));
+  const board = view.container.querySelector('#planning-board');
+  const mine = view.container.querySelector('#planning-mine');
+  const navigation = view.getByRole('navigation', {name:'Planeringens avsnitt'});
+  assert.ok(board && mine);
+  assert.ok(board.compareDocumentPosition(mine) & Node.DOCUMENT_POSITION_FOLLOWING);
+  assert.ok(board.compareDocumentPosition(navigation) & Node.DOCUMENT_POSITION_FOLLOWING);
+  assert.ok(view.getByRole('button', {name:'Spara planering'}));
+});

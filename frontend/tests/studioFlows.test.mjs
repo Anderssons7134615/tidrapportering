@@ -588,3 +588,28 @@ test('unknown planned project stays unselected', async () => {
   await view.findByRole('button', { name: 'Montage', exact: true });
   assert.equal(picker.value, '');
 });
+
+
+test('compact time form exposes project retry when loading fails and keeps manual refresh in additional options', async () => {
+  offline.useOfflineStore.setState({ isOnline: true, pendingEntries: [] });
+  let optionsRequests = 0;
+  const { view } = setup(TimeEntry, { path: '/time-entry?date=2026-10-05', handler: url => {
+    if (url.pathname === '/api/projects/options') {
+      optionsRequests++;
+      return optionsRequests === 1 ? Response.json({ error: 'Testfel' }, { status: 503 }) : [project];
+    }
+    if (url.pathname === '/api/activities') return [activity];
+    if (url.pathname === '/api/users') return [user];
+    if (url.pathname === '/api/time-entries') return [];
+  } });
+  const retry = await view.findByRole('button', { name: 'Uppdatera projekt' });
+  assert.equal(retry.closest('details'), null);
+  fireEvent.click(retry);
+  await waitFor(() => {
+    const more = view.getByText('Fler val').closest('details');
+    assert.ok([...more.querySelectorAll('button')].some(button => button.textContent.includes('Uppdatera projekt')));
+    assert.equal(view.queryByText(/Projektlistan kunde inte uppdateras/), null);
+  });
+  assert.equal(optionsRequests, 2);
+  assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+});

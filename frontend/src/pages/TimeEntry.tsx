@@ -11,7 +11,7 @@ import { useAuthStore } from '../stores/authStore';
 import { useOfflineStore } from '../stores/offlineStore';
 import { enqueueTimeWrite, dispatchTimeWrite, ownsOperation } from '../services/timeWriteQueue';
 import { useHaptic } from '../hooks/useHaptic';
-import { AppShell, Button, DataList, DataRow, FormField, PageHeader, ReviewSummary, TaskSection } from '../components/ui/design';
+import { AppShell, Button, DataList, DataRow, FormField, TaskSection } from '../components/ui/design';
 import { QueryError } from '../components/ui/QueryError';
 import { ProjectPicker } from '../components/ProjectPicker';
 import { formatHours, getDisabledReason, parseDateOnlyLocal, parseSwedishNumber, toDateInputValue } from '../utils/format';
@@ -352,27 +352,11 @@ function TimeEntryForm() {
 
   return (
     <AppShell>
-      <div className="mx-auto max-w-4xl space-y-5">
-        <PageHeader
-          title={isEditMode ? 'Redigera tidrad' : 'Rapportera tid'}
-          description="Välj projekt, aktivitet och timmar för din arbetsdag."
-        />
-
-        {!isEditMode && (
-          <ReviewSummary>
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <p className="text-sm font-semibold text-graphite-950">{selectedDateLabel}</p>
-                <p className="mt-0.5 text-sm text-graphite-600">
-                  {dailyEntries?.length ? `${formatHours(dailyTotal)} rapporterat på dagen` : 'Ingen tid rapporterad på dagen ännu'}
-                </p>
-              </div>
-              <Link to={defaultReturnUrl} className="text-link inline-flex min-h-11 items-center">
-                Tillbaka till veckan
-              </Link>
-            </div>
-          </ReviewSummary>
-        )}
+      <div className="mx-auto max-w-4xl space-y-4">
+        <header className="flex flex-wrap items-center justify-between gap-x-3 border-b border-graphite-200 pb-2">
+          <h1 className="page-title">{isEditMode ? 'Redigera tidrad' : 'Rapportera tid'}</h1>
+          {!isEditMode && <Link to={defaultReturnUrl} className="text-link inline-flex min-h-11 items-center">Tillbaka till veckan</Link>}
+        </header>
 
         {pending && <TaskSection title="Sparandet ligger kvar på enheten">
           <p role="status" className="text-sm">{pending.syncError || 'Väntar på kvittens från servern. Skicka inte en ny kopia.'}</p>
@@ -393,44 +377,9 @@ function TimeEntryForm() {
             }}>{pending.syncErrorCode === 'WEEK_APPROVED' ? 'Kontrollera om veckan är upplåst' : 'Behåll mina uppgifter och hämta senaste version'}</Button>}
           </div>
         </TaskSection>}
-        <form onSubmit={handleSubmit} className="space-y-5 pb-16 lg:pb-0"><fieldset disabled={Boolean(pending) || isSaving} className="space-y-5">
-          {!isEditMode && (
-            <TaskSection className="time-entry-section space-y-4" aria-label="Snabbval">
-              <div className="border-b border-graphite-200 pb-4">
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="mr-1 text-xs font-medium text-graphite-500">Snabbval</span>
-                    <button type="button" onClick={() => setDate(format(new Date(), 'yyyy-MM-dd'))} className="btn-secondary">Idag</button>
-                    <button type="button" onClick={() => setDate(yesterday)} className="btn-secondary">Igår</button>
-                    <button type="button" onClick={copyYesterday} className="btn-secondary">
-                      <Copy className="h-4 w-4" aria-hidden="true" />
-                      Kopiera gårdagen
-                    </button>
-                  </div>
-                  {!!recentProjects?.length && (
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      {recentProjects.map((project) => (
-                        <button
-                          key={project.id}
-                          type="button"
-                          onClick={() => setProjectId(project.id)}
-                          className={`choice-tile text-left ${
-                            projectId === project.id ? 'choice-tile-selected' : 'text-graphite-700'
-                          }`}
-                        >
-                          <span className="block text-sm font-semibold">{project.code}</span>
-                          <span className="block truncate text-xs opacity-80">{project.name}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </TaskSection>
-          )}
-
-          <TaskSection className="time-entry-section space-y-5">
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <form onSubmit={handleSubmit} className={!pending && (!disabledReason || saved) ? "pb-16 lg:pb-4" : "pb-4"}><fieldset disabled={Boolean(pending) || isSaving} className="min-w-0">
+          <TaskSection className="time-entry-section space-y-4">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               {canReportForOthers && (
                 <FormField label="Anställd" controlId="time-entry-user">
                   <select id="time-entry-user" value={selectedUserId} onChange={(event) => setSelectedUserId(event.target.value)} className="input">
@@ -440,30 +389,42 @@ function TimeEntryForm() {
                 </FormField>
               )}
               <FormField label="Datum" controlId="time-entry-date">
-                <input id="time-entry-date" type="date" value={date} onChange={(event) => setDate(event.target.value)} className="input" required />
-                <p className="mt-1 text-xs font-medium text-graphite-500">{selectedDateLabel}</p>
+                <div className={isEditMode ? '' : 'grid grid-cols-[minmax(0,1fr)_auto_auto] gap-2'}>
+                  <input id="time-entry-date" type="date" value={date} onChange={(event) => setDate(event.target.value)} className="input min-w-0" required />
+                  {!isEditMode && <>
+                    <button type="button" onClick={() => setDate(format(new Date(), 'yyyy-MM-dd'))} className="btn-secondary !px-2">Idag</button>
+                    <button type="button" onClick={() => setDate(yesterday)} className="btn-secondary !px-2">Igår</button>
+                  </>}
+                </div>
+                {!isEditMode && <div className="flex flex-wrap items-center justify-between gap-x-2">
+                  <p className="text-xs text-graphite-600">{date && format(parseDateOnlyLocal(date), 'eeee', { locale: sv })} · {dailyEntries?.length ? `${formatHours(dailyTotal)} rapporterat på dagen` : 'Ingen tid rapporterad ännu'}</p>
+                  <button type="button" onClick={copyYesterday} className="text-link inline-flex min-h-11 min-w-11 items-center gap-1.5 text-xs">
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" /> Kopiera gårdagen
+                  </button>
+                </div>}
+                {isEditMode && <p className="mt-1 text-xs font-medium text-graphite-500">{selectedDateLabel}</p>}
               </FormField>
               <div>
                 <FormField label="Projekt" controlId="time-entry-project">
                   <ProjectPicker id="time-entry-project" projects={projects || []} value={projectId} onChange={setProjectId} required={projectRequired} />
                 </FormField>
-                <div className="mt-2 flex min-h-11 flex-wrap items-center justify-between gap-2" aria-live="polite">
+                <div className="flex flex-wrap items-center justify-between gap-x-2" aria-live="polite">
                   <div className="min-w-0 text-xs font-medium">
-                    {!isOnline && Boolean(projects?.length) && <p className="text-amber-800">Offline – visar senast sparade projekt.</p>}
-                    {!isOnline && !projects?.length && <p className="text-amber-800">Offline – inga sparade projekt finns på enheten.</p>}
-                    {isOnline && projectsFailed && <p role="alert" className="text-rose-700">Projektlistan kunde inte uppdateras. Den sparade listan kan vara gammal.</p>}
-                    {isOnline && !projectsFailed && !projectsFetching && projects?.length === 0 && <p className="text-amber-800">Inga aktiva projekt hittades.</p>}
-                    {!projectRequired && <p className="text-graphite-500">Projekt är valfritt för intern tid och frånvaro.</p>}
+                    {!isOnline && Boolean(projects?.length) && <p className="mt-1 text-amber-800">Offline – visar senast sparade projekt.</p>}
+                    {!isOnline && !projects?.length && <p className="mt-1 text-amber-800">Offline – inga sparade projekt finns på enheten.</p>}
+                    {isOnline && projectsFailed && <p role="alert" className="mt-1 text-rose-700">Projektlistan kunde inte uppdateras. Den sparade listan kan vara gammal.</p>}
+                    {isOnline && !projectsFailed && !projectsFetching && projects?.length === 0 && <p className="mt-1 text-amber-800">Inga aktiva projekt hittades.</p>}
+                    {!projectRequired && <p className="mt-1 text-graphite-500">Projekt är valfritt för intern tid och frånvaro.</p>}
                   </div>
-                  <button
+                  {isOnline && (projectsFailed || projects?.length === 0) && <button
                     type="button"
                     onClick={() => void refetchProjects()}
-                    disabled={!isOnline || projectsFetching}
-                    className="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-md px-3 text-sm font-semibold text-primary-800 transition hover:bg-primary-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 disabled:cursor-not-allowed disabled:text-graphite-400"
+                    disabled={projectsFetching}
+                    className="inline-flex min-h-11 min-w-11 items-center gap-2 rounded-md px-2 text-sm font-semibold text-primary-800 transition hover:bg-primary-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 disabled:cursor-not-allowed disabled:text-graphite-400"
                   >
                     <RefreshCw className={`h-4 w-4 ${projectsFetching ? 'animate-spin motion-reduce:animate-none' : ''}`} aria-hidden="true" />
                     {projectsFetching ? 'Uppdaterar projekt' : 'Uppdatera projekt'}
-                  </button>
+                  </button>}
                 </div>
               </div>
               <FormField label="Aktivitet" group>
@@ -472,13 +433,14 @@ function TimeEntryForm() {
                 ) : (
                   <>
                 {!!commonActivities.length && (
-                  <div className="mb-2 grid grid-cols-2 gap-2">
+                  <div className="mb-2 grid grid-cols-2 gap-1.5">
                     {commonActivities.map((activity) => (
                       <button
                         key={activity.id}
                         type="button"
                         onClick={() => setActivityId(activity.id)}
-                        className={`choice-tile px-3 py-2.5 text-left text-sm ${
+                        aria-pressed={activityId === activity.id}
+                        className={`choice-tile !py-1.5 px-3 text-left text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600 ${
                           activityId === activity.id
                             ? 'choice-tile-selected text-primary-800'
                             : 'text-graphite-700'
@@ -512,12 +474,27 @@ function TimeEntryForm() {
                 <button type="button" className="btn-secondary shrink-0 px-3" onClick={() => adjustHours(-0.5)}>-0,5</button>
                 <button type="button" className="btn-secondary shrink-0 px-3" onClick={() => adjustHours(0.5)}>+0,5</button>
               </div>
-              <div className="mt-3 grid grid-cols-4 gap-2">
+              <div className="mt-2 grid grid-cols-4 gap-2">
                 {[2, 4, 7.5, 8].map((preset) => (
-                  <button key={preset} type="button" onClick={() => setHours(String(preset).replace('.', ','))} className="choice-tile py-2 text-sm">{String(preset).replace('.', ',')} h</button>
+                  <button key={preset} type="button" onClick={() => setHours(String(preset).replace('.', ','))} className="choice-tile py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600">{String(preset).replace('.', ',')} h</button>
                 ))}
               </div>
             </FormField>
+
+            {!isEditMode && !!recentProjects?.length && (
+              <FormField label="Senaste projekt" group>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {recentProjects.map((project) => (
+                    <button key={project.id} type="button" onClick={() => setProjectId(project.id)}
+                      aria-pressed={projectId === project.id}
+                      className={`choice-tile min-w-0 !py-1.5 text-left text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600 ${projectId === project.id ? 'choice-tile-selected' : 'text-graphite-700'}`}>
+                      <span className="block break-words text-xs font-medium leading-tight text-graphite-600">{project.code}</span>
+                      <span className="block break-words text-sm leading-tight">{project.name}</span>
+                    </button>
+                  ))}
+                </div>
+              </FormField>
+            )}
 
             <FormField label="Kommentar" controlId="time-entry-note">
               <textarea id="time-entry-note" value={note} onChange={(event) => setNote(event.target.value)} className="input" rows={3} placeholder="Kort kommentar, valfritt" />
@@ -532,6 +509,12 @@ function TimeEntryForm() {
                 <FormField label="Starttid" controlId="time-entry-start"><input id="time-entry-start" type="time" value={startTime} onChange={(event) => setStartTime(event.target.value)} className="input" /></FormField>
                 <FormField label="Sluttid" controlId="time-entry-end"><input id="time-entry-end" type="time" value={endTime} onChange={(event) => setEndTime(event.target.value)} className="input" /></FormField>
               </div>
+              {!(isOnline && (projectsFailed || projects?.length === 0)) && <button type="button" onClick={() => void refetchProjects()}
+                disabled={!isOnline || projectsFetching}
+                className="text-link inline-flex min-h-11 min-w-11 items-center gap-2 disabled:text-graphite-400 disabled:cursor-not-allowed">
+                <RefreshCw className={`h-4 w-4 ${projectsFetching ? 'animate-spin motion-reduce:animate-none' : ''}`} aria-hidden="true" />
+                {projectsFetching ? 'Uppdaterar projekt' : 'Uppdatera projekt'}
+              </button>}
             </details>
 
             <div className="rounded-lg border border-graphite-200 bg-graphite-50 p-3 text-sm text-graphite-700">
@@ -539,7 +522,7 @@ function TimeEntryForm() {
               {selectedProject ? `${selectedProject.code} · ${selectedProject.name}` : 'välj projekt'} · {hours || 'ange timmar'} h · {selectedActivity?.name || 'välj aktivitet'}
             </div>
 
-            <Button type="submit" className="mobile-sticky-submit" isLoading={isSaving} variant={saved ? 'success' : 'primary'} disabledReason={disabledReason}>
+            <Button type="submit" className={!pending && (!disabledReason || saved) ? "mobile-sticky-submit max-[359px]:!static [@media(max-height:779px)]:!static" : "w-full"} isLoading={isSaving} variant={saved ? 'success' : 'primary'} disabledReason={disabledReason}>
               {saved ? <><Check className="h-5 w-5" /> Sparad!</> : <>{isEditMode ? <PencilLine className="h-5 w-5" /> : <Save className="h-5 w-5" />}{isEditMode ? 'Uppdatera tidrad' : 'Spara tidrad'}</>}
             </Button>
           </TaskSection>

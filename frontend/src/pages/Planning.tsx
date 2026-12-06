@@ -90,11 +90,11 @@ export default function Planning() {
   if (plan.isLoading) return <TaskSection><p role="status">Laddar planeringen…</p></TaskSection>;
   if (plan.isError && !draft) return <AppShell><PageHeader title="Planering" /><QueryError title="Planeringen kunde inte hämtas" onRetry={() => void plan.refetch()} /></AppShell>;
   return <AppShell>
-    <PageHeader title="Arbetsplanering" description="Se var teamet arbetar och lämna råd eller tips till planeringen." action={admin && !draft ? <button className="btn-primary" onClick={beginEdit}>{plan.data ? 'Redigera planering' : 'Skapa planering'}</button> : undefined} />
+    <PageHeader title="Arbetsplanering" description={draft ? undefined : "Se var teamet arbetar och lämna råd eller tips till planeringen."} action={admin && !draft ? <button className="btn-primary" onClick={beginEdit}>{plan.data ? 'Redigera planering' : 'Skapa planering'}</button> : undefined} />
     {notice && <p role="status" className="text-sm text-primary-800">{notice}</p>}
-    {plan.data && <p className="text-sm text-graphite-600">Uppdaterad {stamp(plan.data.updatedAt)}</p>}
-    {plan.data && user?.companyId && <MyPlanning document={plan.data.document} userId={user.id} companyId={user.companyId} today={today} projects={projectOptions.isError ? [] : projectOptions.data} />}
-    {content && <nav aria-label="Planeringens avsnitt" className="flex flex-wrap gap-2">{draft ? <a className="btn-secondary" href="#planning-board">Tavla</a> : <a className="btn-secondary" href="#planning-roster">Veckoplan</a>}<a className="btn-secondary" href="#planning-issues">Behöver lösas</a><a className="btn-secondary" href="#planning-jobs">Alla jobb</a>{plan.data && <a className="btn-secondary" href="#planning-comments">Kommentarer och tips</a>}</nav>}
+    {!draft && plan.data && <p className="text-sm text-graphite-600">Uppdaterad {stamp(plan.data.updatedAt)}</p>}
+    {!draft && plan.data && user?.companyId && <MyPlanning document={plan.data.document} userId={user.id} companyId={user.companyId} today={today} projects={projectOptions.isError ? [] : projectOptions.data} />}
+
     {draft && <form className="planning-save planning-save-sticky" onSubmit={e => { e.preventDefault(); save.mutate(); }}>
       <p className="font-semibold">Redigerar planeringen · ändringarna är inte sparade</p>
       <div className="flex flex-wrap gap-2">
@@ -106,9 +106,12 @@ export default function Planning() {
     </form>}
     {!content && <EmptyState title="Ingen planering publicerad ännu" description="En administratör lägger upp planen här. Sedan kan alla i teamet läsa och kommentera." />}
     <ConfirmDialog open={blocker.state === 'blocked'} title="Lämna osparade ändringar?" description="Din planering eller kommentar har inte publicerats." confirmLabel="Lämna sidan" consequence="Osparade ändringar går förlorade." onClose={() => blocker.state === 'blocked' && blocker.reset()} onConfirm={() => blocker.state === 'blocked' && blocker.proceed()} />
-    {draft && admin && <TaskSection title="Planera" id="planning-board">
+    {draft && admin && <TaskSection aria-label="Planera" id="planning-board">
       <PlanningBoard document={draft} onChange={boardChange} accounts={accounts.data} companyId={user?.companyId ?? ''} disabled={save.isPending} today={today} />
     </TaskSection>}
+    {content && <nav aria-label="Planeringens avsnitt" className="flex flex-wrap gap-2">{draft ? <a className="planning-section-link" href="#planning-board">Tavla</a> : <a className="planning-section-link" href="#planning-roster">Veckoplan</a>}<a className="planning-section-link" href="#planning-issues">Behöver lösas</a><a className="planning-section-link" href="#planning-jobs">Alla jobb</a>{plan.data && <a className="planning-section-link" href="#planning-comments">Kommentarer och tips</a>}</nav>}
+    {draft && plan.data && <p className="text-sm text-graphite-600">Uppdaterad {stamp(plan.data.updatedAt)}</p>}
+    {draft && plan.data && user?.companyId && <MyPlanning document={plan.data.document} userId={user.id} companyId={user.companyId} today={today} projects={projectOptions.isError ? [] : projectOptions.data} />}
     {content && <fieldset disabled={save.isPending} className="min-w-0 space-y-5">
       <Collapsible open={!draft} summary="Textläge: fritext per dag, kontokoppling och fördelning per dag">
       <TaskSection title="Veckoplan" id="planning-roster">
@@ -120,7 +123,7 @@ export default function Planning() {
         {week ? <>
           <h3 className="mb-3 font-semibold">{weekLabel(week.startDate)}</h3>
           <PlanningStaffing key={`staffing-${week.startDate}`} week={week} jobs={content.jobs} draft={Boolean(draft)} />
-          {draft && <div className="mb-4"><p className="text-sm text-graphite-600">Koppla varje personrad till ett konto för Min plan. Kopplingen gäller den här veckan och följer med när du lägger till en ny vecka. Min plan ovan visar alltid sparade uppgifter.</p>{accounts.isLoading && <p role="status">Hämtar konton…</p>}{accounts.isError && <QueryError title="Konton kunde inte hämtas" onRetry={() => void accounts.refetch()} />}</div>}
+          {draft && <div className="mb-4"><p className="text-sm text-graphite-600">Koppla varje personrad till ett konto för Min plan. Kopplingen gäller den här veckan och följer med när du lägger till en ny vecka. Min plan visar alltid sparade uppgifter.</p>{accounts.isLoading && <p role="status">Hämtar konton…</p>}{accounts.isError && <QueryError title="Konton kunde inte hämtas" onRetry={() => void accounts.refetch()} />}</div>}
           {admin && draft && <PlanningAssignments key={week.startDate} week={week} jobs={draft.jobs} disabled={save.isPending} onChangeDay={(row, day, assigned, text) => {
             if (save.isPending) return;
             setDraft(current => current && ({ ...current, weeks: current.weeks.map(item => item.startDate === week.startDate

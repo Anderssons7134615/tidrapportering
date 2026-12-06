@@ -187,7 +187,7 @@ export default function PlanningBoard({ document, onChange, accounts, companyId,
         <button type="button" className="btn-secondary" onClick={() => setStart(format(addDays(parseISO(start), 7), 'yyyy-MM-dd'))}>Nästa vecka<ChevronRight size={16} aria-hidden="true" /></button>
       </div>
     </div>
-    <p className="text-sm text-graphite-600">Markera dagar i tavlan (dra med musen över flera dagar, Shift-klicka för ett område, Ctrl-klicka för enstaka). Klicka sedan på ett jobb. Klicka på ett namn för att markera personens två veckor, eller på en dag för hela teamet.</p>
+    <details className="planning-board-help"><summary>Markera dagar, välj sedan jobb</summary><p className="text-sm text-graphite-600">Markera dagar i tavlan (dra med musen över flera dagar, Shift-klicka för ett område, Ctrl-klicka för enstaka). Klicka sedan på ett jobb. Klicka på ett namn för att markera personens två veckor, eller på en dag för hela teamet.</p></details>
 
     <div className="planning-board-tools" aria-label="Planera valda dagar" role="group">
       <div className="planning-board-selection">
@@ -206,22 +206,9 @@ export default function PlanningBoard({ document, onChange, accounts, companyId,
             <span className={`planning-board-usage${usage.get(name) ? '' : ' is-empty'}`}>{usage.get(name) ? plural(usage.get(name)!, 'dag', 'dagar') : 'Ej bemannat'}</span>
           </button>
         </li>)}</ul> : <p className="text-sm text-graphite-600">Inga jobb ännu. Lägg till ett projekt eller jobb nedan.</p>}
-        <form className="planning-board-addjob" onSubmit={event => { event.preventDefault(); addJobFromInput(); }}>
-          <label htmlFor={`${ids}-job`} className="sr-only">Projekt eller nytt jobb</label>
-          <input id={`${ids}-job`} className="input" list={`${ids}-projects`} maxLength={200} disabled={disabled} value={jobText} onChange={event => setJobText(event.target.value)} placeholder={projects.isError ? 'Skriv jobbnamn (projekten kunde inte hämtas)' : 'Sök projekt eller skriv jobb, t.ex. Service Ica'} />
-          <datalist id={`${ids}-projects`}>{projectChoices.map(project => <option key={project.id} value={projectJobName(project)}>{project.customer?.name ?? ''}</option>)}</datalist>
-          <button className="btn-secondary" disabled={disabled || !jobText.trim()} aria-label={selected.size ? 'Lägg till jobbet och sätt det på valda dagar' : 'Lägg till jobbet i listan'}>{selected.size ? 'Lägg till och sätt' : 'Lägg till'}</button>
-        </form>
         <label className="planning-board-keep"><input type="checkbox" checked={keepExisting} onChange={event => setKeepExisting(event.target.checked)} /> Behåll befintliga jobb (lägg till som extra jobb samma dag)</label>
       </div>
-      <form className="planning-board-text" onSubmit={event => { event.preventDefault(); if (dayText.trim()) run({ type: 'text', text: dayText.trim() }, count => `Texten satt på ${plural(count, 'dag', 'dagar')}.`); }}>
-        <label htmlFor={`${ids}-text`} className="label">Text på valda dagar (t.ex. Ledig, Sjuk, Kurs)</label>
-        <div className="flex flex-wrap gap-2">
-          <input id={`${ids}-text`} className="input" maxLength={500} disabled={disabled} value={dayText} onChange={event => setDayText(event.target.value)} />
-          <button className="btn-secondary" disabled={disabled || !selected.size || !dayText.trim()}>Sätt text</button>
-          {['Ledig', 'Semester'].map(text => <button key={text} type="button" className="btn-secondary" disabled={disabled || !selected.size} aria-label={`Markera valda dagar som ${text} (tar bort jobben)`} onClick={() => run({ type: 'text', text, clearJobs: true }, count => `${text} satt på ${plural(count, 'dag', 'dagar')}, jobben borttagna.`)}>{text}</button>)}
-        </div>
-      </form>
+
     </div>
     {notice && <p role="status" className="planning-board-notice">{notice}</p>}
 
@@ -298,6 +285,23 @@ export default function PlanningBoard({ document, onChange, accounts, companyId,
         </tbody>
       </table>
       {!rows.length && <p className="p-4 text-sm text-graphite-600">Ingen personal i de här veckorna. Lägg till personal nedan, eller kopiera förra veckan.</p>}
+    </div>
+
+    <div className="planning-board-extra-tools">
+        <form className="planning-board-addjob" onSubmit={event => { event.preventDefault(); addJobFromInput(); }}>
+          <label htmlFor={`${ids}-job`} className="sr-only">Projekt eller nytt jobb</label>
+          <input id={`${ids}-job`} className="input" list={`${ids}-projects`} maxLength={200} disabled={disabled} value={jobText} onChange={event => setJobText(event.target.value)} placeholder={projects.isError ? 'Skriv jobbnamn (projekten kunde inte hämtas)' : 'Sök projekt eller skriv jobb, t.ex. Service Ica'} />
+          <datalist id={`${ids}-projects`}>{projectChoices.map(project => <option key={project.id} value={projectJobName(project)}>{project.customer?.name ?? ''}</option>)}</datalist>
+          <button className="btn-secondary" disabled={disabled || !jobText.trim()} aria-label={selected.size ? 'Lägg till jobbet och sätt det på valda dagar' : 'Lägg till jobbet i listan'}>{selected.size ? 'Lägg till och sätt' : 'Lägg till'}</button>
+        </form>
+      <form className="planning-board-text" onSubmit={event => { event.preventDefault(); if (dayText.trim()) run({ type: 'text', text: dayText.trim() }, count => `Texten satt på ${plural(count, 'dag', 'dagar')}.`); }}>
+        <label htmlFor={`${ids}-text`} className="label">Text på valda dagar (t.ex. Ledig, Sjuk, Kurs)</label>
+        <div className="flex flex-wrap gap-2">
+          <input id={`${ids}-text`} className="input" maxLength={500} disabled={disabled} value={dayText} onChange={event => setDayText(event.target.value)} />
+          <button className="btn-secondary" disabled={disabled || !selected.size || !dayText.trim()}>Sätt text</button>
+          {['Ledig', 'Semester'].map(text => <button key={text} type="button" className="btn-secondary" disabled={disabled || !selected.size} aria-label={`Markera valda dagar som ${text} (tar bort jobben)`} onClick={() => run({ type: 'text', text, clearJobs: true }, count => `${text} satt på ${plural(count, 'dag', 'dagar')}, jobben borttagna.`)}>{text}</button>)}
+        </div>
+      </form>
     </div>
 
     <div className="planning-board-people">
