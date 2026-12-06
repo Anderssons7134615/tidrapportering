@@ -1,10 +1,21 @@
 import { addDays, format, parseISO, startOfISOWeek } from 'date-fns';
+import { projectJobName } from './planningBoard';
+import type { ProjectOption } from '../types';
 import type { PlanningDocument, PlanningWeek } from '../types/planning';
 
 export function stockholmDate(now = new Date()) {
   const parts = new Intl.DateTimeFormat('en', { timeZone: 'Europe/Stockholm', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
   const part = (name: string) => parts.find(item => item.type === name)!.value;
   return `${part('year')}-${part('month')}-${part('day')}`;
+}
+
+// A plan is historically free text. Only match the exact board label or a
+// unique named job; never guess from partial strings.
+export function plannedProject(label: string, jobs: PlanningDocument['jobs'], projects: ProjectOption[]) {
+  const name = label.trim();
+  if (!name || jobs.filter(job => job.name.trim() === name).length !== 1) return undefined;
+  const matches = projects.filter(project => projectJobName(project) === name || project.name.trim() === name);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 export function nextWeekday(date: string) {

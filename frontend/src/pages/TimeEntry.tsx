@@ -48,7 +48,7 @@ function writeReferenceCache(key: string, value: unknown) {
 
 export default function TimeEntry() {
   const [searchParams] = useSearchParams();
-  return <TimeEntryForm key={`${searchParams.get('id') || ''}:${searchParams.get('pending') || ''}`} />;
+  return <TimeEntryForm key={`${searchParams.get('id') || ''}:${searchParams.get('pending') || ''}:${searchParams.get('projectId') || ''}:${searchParams.get('projectId') ? searchParams.get('date') || '' : ''}`} />;
 }
 
 function TimeEntryForm() {
@@ -65,6 +65,7 @@ function TimeEntryForm() {
 
   const [date, setDate] = useState(searchParams.get('date') || format(new Date(), 'yyyy-MM-dd'));
   const [projectId, setProjectId] = useState('');
+  const plannedProjectId = useRef(!entryId && !searchParams.get('pending') ? searchParams.get('projectId') : null);
   const [activityId, setActivityId] = useState('');
   const [selectedUserId, setSelectedUserId] = useState(searchParams.get('userId') || '');
   const [hours, setHours] = useState('');
@@ -126,6 +127,12 @@ function TimeEntryForm() {
     queryFn: projectsApi.options,
     ...referenceQueryCache(() => readReferenceCache<ProjectOption[]>(projectsCacheKey)),
   });
+  useEffect(() => {
+    const requested = plannedProjectId.current;
+    if (!requested || projectsFetching || projectsFailed || !projects) return;
+    plannedProjectId.current = null;
+    if (projects.some(project => project.id === requested)) setProjectId(current => current || requested);
+  }, [projects, projectsFetching, projectsFailed]);
   const {
     data: activities,
     isError: activitiesFailed,

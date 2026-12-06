@@ -564,3 +564,27 @@ test('an unchanged checkbox in an older user dialog does not overwrite a newer p
   await waitFor(() => assert.equal(update?.name, 'Uppdaterat namn'));
   assert.equal(allowed, false);
 });
+
+test('planned date and active project prefill the existing time form without auto-saving', async () => {
+  const { view } = setup(TimeEntry, { path: '/time-entry?date=2026-10-05&projectId=p1', handler: url => {
+    if (url.pathname === '/api/projects/options') return [project];
+    if (url.pathname === '/api/activities') return [activity];
+    if (url.pathname === '/api/users') return [user];
+    if (url.pathname === '/api/time-entries') return [];
+  } });
+  const picker = await view.findByRole('combobox', { name: 'Projekt' });
+  await waitFor(() => assert.match(picker.value, /0042.*Montageprojekt/));
+  assert.equal(view.getByLabelText('Datum').value, '2026-10-05');
+  assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+});
+test('unknown planned project stays unselected', async () => {
+  const { view } = setup(TimeEntry, { path: '/time-entry?date=2026-10-05&projectId=unknown', handler: url => {
+    if (url.pathname === '/api/projects/options') return [project];
+    if (url.pathname === '/api/activities') return [activity];
+    if (url.pathname === '/api/users') return [user];
+    if (url.pathname === '/api/time-entries') return [];
+  } });
+  const picker = await view.findByRole('combobox', { name: 'Projekt' });
+  await view.findByRole('button', { name: 'Montage', exact: true });
+  assert.equal(picker.value, '');
+});

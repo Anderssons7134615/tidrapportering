@@ -3,7 +3,7 @@ import { useBlocker } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { addDays, format, getISOWeek, getISOWeekYear, parseISO, startOfISOWeek } from 'date-fns';
 import { sv } from 'date-fns/locale';
-import { planningApi, usersApi } from '../services/api';
+import { planningApi, projectsApi, usersApi } from '../services/api';
 import { useAuthStore } from '../stores/authStore';
 import { AppShell, PageHeader, TaskSection, EmptyState, FormField, ConfirmDialog } from '../components/ui/design';
 import { QueryError } from '../components/ui/QueryError';
@@ -26,6 +26,7 @@ export default function Planning() {
   const cache = useQueryClient();
   const key = ['planning', user?.companyId];
   const plan = useQuery({ queryKey: key, queryFn: planningApi.get, refetchInterval: 30000 });
+  const projectOptions = useQuery({ queryKey: ['planning-project-options', user?.companyId], queryFn: projectsApi.options, enabled: Boolean(plan.data && user?.companyId), staleTime: 60_000 });
   const [draft, setDraft] = useState<PlanningDocument | null>(null);
   const accounts = useQuery({ queryKey: ['planning-accounts', user?.companyId], queryFn: usersApi.list, enabled: admin && Boolean(draft) });
   const [today, setToday] = useState(stockholmDate);
@@ -92,7 +93,7 @@ export default function Planning() {
     <PageHeader title="Arbetsplanering" description="Se var teamet arbetar och lämna råd eller tips till planeringen." action={admin && !draft ? <button className="btn-primary" onClick={beginEdit}>{plan.data ? 'Redigera planering' : 'Skapa planering'}</button> : undefined} />
     {notice && <p role="status" className="text-sm text-primary-800">{notice}</p>}
     {plan.data && <p className="text-sm text-graphite-600">Uppdaterad {stamp(plan.data.updatedAt)}</p>}
-    {plan.data && user?.companyId && <MyPlanning document={plan.data.document} userId={user.id} companyId={user.companyId} today={today} />}
+    {plan.data && user?.companyId && <MyPlanning document={plan.data.document} userId={user.id} companyId={user.companyId} today={today} projects={projectOptions.isError ? [] : projectOptions.data} />}
     {content && <nav aria-label="Planeringens avsnitt" className="flex flex-wrap gap-2">{draft ? <a className="btn-secondary" href="#planning-board">Tavla</a> : <a className="btn-secondary" href="#planning-roster">Veckoplan</a>}<a className="btn-secondary" href="#planning-issues">Behöver lösas</a><a className="btn-secondary" href="#planning-jobs">Alla jobb</a>{plan.data && <a className="btn-secondary" href="#planning-comments">Kommentarer och tips</a>}</nav>}
     {draft && <form className="planning-save planning-save-sticky" onSubmit={e => { e.preventDefault(); save.mutate(); }}>
       <p className="font-semibold">Redigerar planeringen · ändringarna är inte sparade</p>

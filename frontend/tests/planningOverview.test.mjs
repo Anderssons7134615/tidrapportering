@@ -117,3 +117,30 @@ test('staffing counts exact unique jobs, retains ambiguous text and never interp
   assert.ok(within(missing).getByText('B'));
   assert.equal(view.queryByRole('alert'), null);
 });
+
+test('planned projects match only one active option and one explicit job', () => {
+  const a = {id: 'p1', code: '0042', name: 'Micropol', customer: null};
+  const b = {id: 'p2', code: '0043', name: 'Micropol', customer: null};
+  const jobs = [{name: '0042 Micropol'}, {name: 'Micropol'}];
+  assert.equal(overview.plannedProject('0042 Micropol', jobs, [a, b]).id, 'p1');
+  assert.equal(overview.plannedProject('Micropol', jobs, [a, b]), undefined);
+  assert.equal(overview.plannedProject('Micropol', jobs, [a]).id, 'p1');
+  assert.equal(overview.plannedProject('Micro', jobs, [a]), undefined);
+  assert.equal(overview.plannedProject('0042 Micropol', jobs, []), undefined);
+  assert.equal(overview.plannedProject('0042 Micropol', [...jobs, jobs[0]], [a]), undefined);
+});
+
+test('Min plan links an exact planned project to the existing form with the correct date', async () => {
+  const { MemoryRouter } = await import('react-router-dom');
+  const document = structuredClone(plan);
+  document.jobs = [{name: '0042 Micropol'}, {name: 'Ledig'}];
+  document.weeks[0].people[0].days[0] = '0042 Micropol';
+  document.weeks[0].people[0].days[1] = 'Ledig';
+  const view = render(React.createElement(MemoryRouter, null, React.createElement(MyPlanning, {
+    document, userId: 'u1', companyId: 'a', today: '2026-10-26',
+    projects: [{id: 'p1', code: '0042', name: 'Micropol', customer: null}]
+  })));
+  const link = view.getByRole('link', {name: 'Rapportera tid: 0042 Micropol'});
+  assert.equal(link.getAttribute('href'), '/time-entry?date=2026-10-26&projectId=p1');
+  assert.equal(view.queryByRole('link', {name: 'Rapportera tid: Ledig'}), null);
+});
