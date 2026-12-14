@@ -51,6 +51,10 @@ export function ProjectDialog({ project, onClose, onSaved }: { project?: Editabl
     // Only send values the user changed, preserving those unrelated updates.
     const changes = project ? Object.fromEntries(Object.entries(data).filter(([key, value]) => {
       const previous = key === 'employeeCanSeeResults' ? Boolean(project.employeeCanSeeResults) : project[key as keyof EditableProject] ?? null;
+      // Compare text as the form reads it, including the textarea's normalized line endings.
+      if (typeof previous === 'string' && ['name', 'code', 'site', 'notes'].includes(key)) {
+        return value !== (previous.replace(/\r\n?/g, '\n').trim() || null);
+      }
       return value !== previous;
     })) as Partial<Project> : data;
     if (!Object.keys(changes).length) {
@@ -63,14 +67,14 @@ export function ProjectDialog({ project, onClose, onSaved }: { project?: Editabl
 
   return (
     <Dialog open onClose={close} title={project ? 'Redigera projekt' : 'Nytt projekt'} description={project ? `${project.code} · ${project.name}` : employeeCreate ? 'Ange namn, kund och arbetsplats. Projektnummer skapas automatiskt.' : 'Fyll i projektets uppgifter.'} footer={
-      <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+      <div className="flex flex-wrap justify-end gap-2">
+        {error && <p role="alert" className="w-full text-sm text-rose-700">{error}</p>}
         <button type="button" className="btn-secondary" onClick={close} disabled={save.isPending}>Avbryt</button>
         <button type="submit" form="project-form" className="btn-primary" disabled={save.isPending}>{save.isPending ? 'Sparar…' : project ? 'Spara ändringar' : 'Skapa projekt'}</button>
       </div>
     }>
       <form id="project-form" onSubmit={handleSubmit}>
-        {error && <p role="alert" className="mb-4 text-sm text-rose-700">{error}</p>}
-        <fieldset disabled={save.isPending} className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2">
+        <fieldset disabled={save.isPending} className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 sm:gap-4">
           <ProjectField autoFocus name="name" label="Projektnamn" defaultValue={project?.name} minLength={2} required />
           {!employeeCreate && <ProjectField name="code" label="Projektnummer" value={code ?? project?.code ?? nextCode?.code ?? ''} onChange={(event) => setCode(event.target.value)} required />}
           <label><span className="label">Kund</span><select name="customerId" className="input" value={customerId} onChange={(event) => setCustomerId(event.target.value)}>

@@ -65,6 +65,71 @@ test('real projects route is the workspace and includes all 251 original project
   assert.equal(requests.some(request => /economy|project-portfolio|materials|supplier-invoices|project-control/.test(request.path)), false);
 });
 
+test('a supervisor can edit a different row in place without losing the selection, filters or keyboard focus', async () => {
+  const { view } = setup({ role: 'SUPERVISOR', path: '/projects/p-0?q=Prov&scope=active&tab=notes', count: 51, handler: (path, method, body) => {
+    if (path === '/api/project-workspace') {
+      records[50].notes = 'Äldre anteckning\r\nAndra raden\r\n';
+      records[50].site = 'Provplats ';
+    }
+    if (path === '/api/customers') return [{ id: 'c1', name: 'Provkund' }];
+    if (path === '/api/projects/p-50' && method === 'PUT') { Object.assign(records[50], body); return records[50]; }
+  } });
+  const list = within(await view.findByRole('region', { name: 'Projektlista' }));
+  const edit = list.getByRole('button', { name: 'Redigera 0050 · Provprojekt 50' });
+  assert.equal(edit.closest('a'), null);
+  edit.focus();
+  fireEvent.click(edit);
+  const form = within(view.getByRole('dialog', { name: 'Redigera projekt' }));
+  assert.equal(form.getByLabelText('Projektnamn').value, 'Provprojekt 50');
+  fireEvent.change(form.getByLabelText('Projektnamn'), { target: { value: 'Provprojekt ändrat' } });
+  fireEvent.click(form.getByRole('button', { name: 'Spara ändringar' }));
+  await list.findByRole('link', { name: /Provprojekt ändrat/ });
+  assert.deepEqual(requests.filter(r => r.method !== 'GET'), [{ path: '/api/projects/p-50', method: 'PUT', body: { name: 'Provprojekt ändrat' } }]);
+  assert.equal(document.activeElement === edit, true);
+  assert.equal(list.getByRole('link', { current: true }).getAttribute('href'), '/projects/p-0?q=Prov&scope=active&tab=notes');
+  assert.equal(view.getByRole('tab', { name: 'Anteckningar' }).getAttribute('aria-selected'), 'true');
+  fireEvent.click(edit);
+  fireEvent.click(view.getByRole('button', { name: 'Avbryt' }));
+  assert.equal(document.activeElement === edit, true);
+  assert.equal(requests.filter(r => r.method !== 'GET').length, 1);
+});
+
+test('employees can open project details but cannot edit from either the list or the panel', async () => {
+  const { view } = setup({ role: 'EMPLOYEE', path: '/projects/p-0' });
+  await view.findByRole('heading', { name: 'Provprojekt 0' });
+  assert.equal(view.queryByRole('button', { name: /^Redigera/ }), null);
+  assert.ok(view.getByRole('button', { name: 'Nytt projekt' }));
+  assert.equal(requests.some(r => r.path === '/api/customers' || r.method !== 'GET'), false);
+});
+
+test('switching projects resets the panel scroll without scrolling the desktop list', async (t) => {
+  const { view } = setup({ path: '/projects/p-0' });
+  const panel = await view.findByRole('region', { name: 'Projektpanel' });
+  const scroll = t.mock.method(panel, 'scrollIntoView');
+  panel.scrollTop = 500;
+  fireEvent.click(view.getByRole('link', { name: /Provprojekt 2/ }));
+  await within(panel).findByRole('heading', { name: 'Provprojekt 2' });
+  assert.equal(panel.scrollTop, 0);
+  assert.equal(scroll.mock.callCount(), 0);
+  assert.ok(within(panel).getByRole('button', { name: 'Redigera Provprojekt 2' }));
+});
+
+test('on a narrow screen project details start at the header and back returns to the same row', async (t) => {
+  const matchMedia = window.matchMedia;
+  t.mock.method(window, 'matchMedia', query => ({ ...matchMedia(query), matches: query === '(max-width: 1279px)' }));
+  const { view } = setup();
+  const row = await view.findByRole('link', { name: /Provprojekt 2/ });
+  const panel = view.getByRole('region', { name: 'Projektpanel' });
+  const showPanel = t.mock.method(panel, 'scrollIntoView');
+  const showRow = t.mock.method(row, 'scrollIntoView');
+  fireEvent.click(row);
+  await within(panel).findByRole('heading', { name: 'Provprojekt 2' });
+  assert.deepEqual(showPanel.mock.calls[0].arguments, [{ block: 'start' }]);
+  fireEvent.click(within(panel).getByRole('link', { name: 'Till projektlistan' }));
+  assert.deepEqual(showRow.mock.calls[0].arguments, [{ block: 'center' }]);
+  assert.equal(document.activeElement === row, true);
+});
+
 test('opening a project keeps its older notes and shows only hours, with no financial API calls', async () => {
   const { view } = setup({ path: '/projects/p-0' });
   await view.findByRole('heading', { name: 'Provprojekt 0' });

@@ -295,6 +295,20 @@
     @apply border-t border-graphite-200 px-5 py-4;
   }
 
+  html:has(dialog[open] #project-form) {
+    overflow: hidden;
+  }
+
+  .dialog-surface:has(#project-form) {
+    margin-block: auto;
+    overflow-wrap: anywhere;
+    scroll-padding-bottom: 6rem;
+  }
+
+  .dialog-surface:has(#project-form) .dialog-footer {
+    @apply sticky bottom-0 bg-white px-3 py-3 sm:px-5 sm:py-4;
+  }
+
   .text-link {
     @apply shrink-0 text-sm font-semibold text-primary-700 underline-offset-4 hover:text-primary-800 hover:underline;
   }
