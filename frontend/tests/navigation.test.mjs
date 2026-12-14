@@ -144,7 +144,7 @@ test('offline rows remain owned, visible and inert behind the open drawer', () =
   const own = { ownerUserId: 'u1', localId: 'local', syncError: 'Behöver kontrolleras', syncErrorCode: 'LEGACY_SYNC_REQUIRES_REVIEW' };
   const { view } = setup({ pending: [own, { ...own, ownerUserId: 'other', localId: 'other' }] });
   const alert = view.getByRole('alert');
-  assert.match(alert.textContent, /1 sparade ändringar/);
+  assert.match(alert.textContent, /1 sparad ändring/);
   assert.ok(within(alert).getByRole('button', { name: 'Hämta sparade rader' }));
   fireEvent.click(view.getByRole('button', { name: 'Meny', exact: true }));
   assert.equal(alert.hasAttribute('inert'), true);

@@ -102,6 +102,24 @@ test('employees can open project details but cannot edit from either the list or
   assert.equal(requests.some(r => r.path === '/api/customers' || r.method !== 'GET'), false);
 });
 
+test('active project reporting preserves filters, tab and project for employees and supervisors', async () => {
+  const path = '/projects/p-0?q=Prov&scope=active&tab=notes';
+  for (const role of ['EMPLOYEE', 'SUPERVISOR']) {
+    const { view } = setup({ role, path });
+    const link = await view.findByRole('link', { name: 'Rapportera tid här' });
+    const url = new URL(link.getAttribute('href'), 'http://localhost');
+    assert.equal(url.pathname, '/time-entry');
+    assert.equal(url.searchParams.get('projectId'), 'p-0');
+    assert.equal(url.searchParams.get('return'), path);
+    assert.equal(url.searchParams.get('date'), new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' }));
+    cleanup();
+  }
+  const { view } = setup({ path: '/projects/p-1' });
+  await view.findByRole('heading', { name: 'Provprojekt 1' });
+  assert.equal(view.queryAllByRole('link', { name: 'Rapportera tid här' }).length, 0);
+  assert.equal(requests.some(r => r.method !== 'GET'), false);
+});
+
 test('switching projects resets the panel scroll without scrolling the desktop list', async (t) => {
   const { view } = setup({ path: '/projects/p-0' });
   const panel = await view.findByRole('region', { name: 'Projektpanel' });

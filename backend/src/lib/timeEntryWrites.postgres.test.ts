@@ -36,6 +36,102 @@ async function setup(t: TestContext) {
   return { actor, user, company, project, activity, input, service, app, receipts, rows, lock };
 }
 
+async function copyFixture(t: TestContext) {
+  const c = await setup(t);
+  const first = await c.service.create(c.actor, { ...c.input, note: 'Privat', startTime: '07:00', endTime: '15:00', gpsLat: 55, gpsLng: 12 }, randomUUID());
+  const second = await c.service.create(c.actor, { ...c.input, hours: 2, billable: false }, randomUUID());
+  const rows = [{ id: second.id, revision: 1, hours: 1.25 }, { id: first.id, revision: 1, hours: 6.75 }];
+  const payload = { sourceDate: '2026-10-05', date: '2026-10-12', userId: c.user.id, rows, targetRows: [] };
+  const send = (change = {}, requestKey = randomUUID(), role = 'EMPLOYEE') => c.app.inject({
+    method: 'POST', url: '/time/operations', headers: { 'x-role': role },
+    payload: { operation: 'COPY_DAY', requestKey, payload: { ...payload, ...change } },
+  });
+  const copied = () => db.timeEntry.findMany({ where: { userId: c.user.id, date: new Date(payload.date) }, orderBy: { hours: 'asc' } });
+  return { ...c, send, copied, selected: rows };
+}
+
+test('copy day: two adjusted rows commit together and parallel retries replay the entire receipt', async t => {
+  const c = await copyFixture(t);
+  const key = randomUUID();
+  const results = await Promise.all([c.send({}, key), c.send({}, key)]);
+  for (const response of results) assert.equal(response.statusCode, 200, response.body);
+  const rows = await c.copied();
+  assert.equal(rows.length, 2);
+  assert.deepEqual(results.map(r => r.json().outcome).sort(), ['CREATED', 'REPLAYED']);
+  for (const response of results) {
+    assert.equal(response.json().operation, 'COPY_DAY');
+    assert.deepEqual(response.json().resultIds, rows.map(row => row.id));
+    assert.equal(response.json().requestKey, key);
+    assert.equal('approvedBillingRateSnapshot' in response.json(), false);
+  }
+  assert.deepEqual(rows.map(row => [row.hours, row.billable]), [[1.25, false], [6.75, true]]);
+  assert.ok(rows.every(row => row.projectId === c.project.id && row.activityId === c.activity.id && row.status === 'SUBMITTED'
+    && row.note === null && row.startTime === null && row.endTime === null && row.gpsLat === null && row.gpsLng === null
+    && row.approverId === null && row.invoiceStatus === 'UNINVOICED'));
+  assert.equal(await db.weekLock.count({ where: { userId: c.user.id, status: 'SUBMITTED' } }), 2);
+  assert.equal(await db.obsidianSyncEvent.count({ where: { companyId: c.company.id } }), 4);
+  assert.equal(await db.auditLog.count({ where: { userId: c.user.id, action: 'CREATE' } }), 4);
+  assert.equal((await c.send({ rows: [c.selected[0]] }, key)).json().code, 'WRITE_KEY_CONFLICT');
+  await assert.rejects(c.service.create(c.actor, c.input, key), { code: 'WRITE_KEY_CONFLICT' });
+  assert.equal((await c.send()).json().code, 'COPY_TARGET_CHANGED');
+  assert.equal(await c.rows(), 4);
+  assert.equal(await c.receipts(), 3);
+});
+
+test('copy day: independent simultaneous requests cannot both add to the same reviewed day', async t => {
+  const c = await copyFixture(t);
+  const results = await Promise.all([c.send(), c.send()]);
+  assert.deepEqual(results.map(result => result.statusCode).sort(), [200, 409]);
+  assert.equal((await c.copied()).length, 2);
+  assert.equal(await c.receipts(), 3);
+});
+
+test('copy day: changed source, wrong date, other user, inactive job and approved week are blocked', async t => {
+  const c = await copyFixture(t);
+  const foreign = await copyFixture(t);
+  assert.equal((await c.send({}, randomUUID(), 'ACCOUNTANT')).statusCode, 403);
+  assert.equal((await c.send({ userId: foreign.user.id })).statusCode, 403);
+  assert.equal((await c.send({ userId: foreign.user.id, rows: foreign.selected }, randomUUID(), 'SUPERVISOR')).json().code, 'COPY_SOURCE_CHANGED');
+  assert.equal((await c.send({ sourceDate: '2026-10-06' })).json().code, 'COPY_SOURCE_CHANGED');
+  await db.project.update({ where: { id: c.project.id }, data: { active: false } });
+  assert.equal((await c.send()).json().code, 'INVALID_REFERENCE');
+  await db.project.update({ where: { id: c.project.id }, data: { active: true } });
+  await c.service.update(c.actor, c.selected[1].id, { billable: false }, 1, randomUUID());
+  assert.equal((await c.send()).json().code, 'COPY_SOURCE_CHANGED');
+  await db.weekLock.create({ data: { userId: c.user.id, weekStartDate: new Date('2026-10-12'), status: 'APPROVED' } });
+  assert.equal((await c.send({ rows: [c.selected[0]] })).json().code, 'WEEK_APPROVED');
+  assert.equal((await c.copied()).length, 0);
+  assert.equal(await c.receipts(), 3);
+  assert.equal(await foreign.rows(), 2);
+});
+
+test('copy day: invalid second row rolls back the first row, audit, outbox, lock and receipt', async t => {
+  const c = await copyFixture(t);
+  const absence = await db.activity.findFirstOrThrow({ where: { companyId: c.company.id, category: 'ABSENCE' } });
+  await c.service.update(c.actor, c.selected[1].id, { activityId: absence.id, projectId: null }, 1, randomUUID());
+  const counts = () => Promise.all([c.rows(), c.receipts(), db.auditLog.count({ where: { userId: c.user.id } }),
+    db.obsidianSyncEvent.count({ where: { companyId: c.company.id } }), db.weekLock.count({ where: { userId: c.user.id } })]);
+  const before = await counts();
+  const response = await c.send({ rows: [c.selected[0], { ...c.selected[1], revision: 2 }] });
+  assert.equal(response.json().code, 'COPY_ABSENCE');
+  assert.deepEqual(await counts(), before);
+});
+
+test('copy day: manager can copy within a colleague’s account after reviewing existing destination hours', async t => {
+  const c = await copyFixture(t);
+  const colleague = await db.user.create({ data: { companyId: c.company.id, name: 'TEST', email: `${randomUUID()}@test.invalid`, password: 'TEST' } });
+  const source = await c.service.create(c.actor, { ...c.input, userId: colleague.id }, randomUUID());
+  const target = await c.service.create(c.actor, { ...c.input, userId: colleague.id, date: new Date('2026-10-12'), hours: 20 }, randomUUID());
+  const copy = (hours: number, revision = 1) => c.send({
+    userId: colleague.id, rows: [{ id: source.id, revision: 1, hours }], targetRows: [{ id: target.id, revision }],
+  }, randomUUID(), 'SUPERVISOR');
+  assert.equal((await copy(3, 2)).json().code, 'COPY_TARGET_CHANGED');
+  assert.equal((await copy(4.01)).json().code, 'COPY_DAY_LIMIT');
+  assert.equal((await copy(4)).statusCode, 200);
+  assert.equal(await db.timeEntry.count({ where: { userId: colleague.id } }), 3);
+  assert.equal(await c.rows(), 2);
+});
+
 test('time writes: concurrent duplicate create, mismatched intent, and deletion tombstone', async t => {
   const c = await setup(t); const key = randomUUID();
   const results = await Promise.all([c.service.create(c.actor, c.input, key), c.service.create(c.actor, c.input, key)]);

@@ -4,6 +4,12 @@ import type { TimeWriteAck, TimeWriteOperation } from '../types/timeWrite';
 import { timeEntriesApi } from './api';
 
 const flights = new Map<string, Promise<TimeWriteAck>>();
+// These errors are returned only after looking up the original receipt and
+// reserving the same key. A committed copy would have been replayed instead.
+const copyRejections = new Set([
+  'COPY_SOURCE_CHANGED', 'COPY_TARGET_CHANGED', 'COPY_ABSENCE', 'COPY_DAY_LIMIT',
+  'WEEK_APPROVED', 'INVALID_REFERENCE', 'PROJECT_REQUIRED',
+]);
 export function ownsOperation(row: PendingEntry) {
   const user = useAuthStore.getState().user;
   return Boolean(user && row.ownerUserId === user.id && (!row.ownerCompanyId || row.ownerCompanyId === user.companyId));
@@ -25,7 +31,8 @@ export function enqueueTimeWrite(write: TimeWriteOperation): PendingEntry {
   const payload = 'payload' in write ? write.payload : {};
   return state.addOperation({ ownerUserId: user.id, ownerCompanyId: user.companyId, write,
     date: 'date' in payload ? payload.date || '' : 'weekStart' in payload ? payload.weekStart : '',
-    hours: 'hours' in payload ? payload.hours || 0 : 'hoursPerDay' in payload ? payload.hoursPerDay * 5 : 0,
+    hours: write.operation === 'COPY_DAY' ? write.payload.rows.reduce((sum, row) => sum + row.hours, 0)
+      : 'hours' in payload ? payload.hours || 0 : 'hoursPerDay' in payload ? payload.hoursPerDay * 5 : 0,
     activityId: 'activityId' in payload ? payload.activityId || '' : '',
     billable: 'billable' in payload ? payload.billable ?? false : false,
     ...('projectId' in payload ? { projectId: payload.projectId } : {}),
@@ -42,7 +49,10 @@ export function dispatchTimeWrite(row: PendingEntry): Promise<TimeWriteAck> {
       const operation = operationOf(row);
       const ack = await timeEntriesApi.write({ ...operation, requestKey: row.localId });
       const expected = operation.operation === 'UPDATE' ? 'UPDATED' : operation.operation === 'DELETE' ? 'DELETED' : 'CREATED';
-      if (ack.requestKey !== row.localId || ![expected, 'REPLAYED'].includes(ack.outcome) || !ack.resultIds?.length || ('id' in operation && ack.resultIds[0] !== operation.id)) {
+      const incompleteCopy = operation.operation === 'COPY_DAY' && (ack.operation !== 'COPY_DAY' ||
+        !Array.isArray(ack.resultIds) || ack.resultIds.some(id => typeof id !== 'string' || !id) ||
+        ack.resultIds.length !== operation.payload.rows.length || new Set(ack.resultIds).size !== operation.payload.rows.length);
+      if (incompleteCopy || ack.requestKey !== row.localId || ![expected, 'REPLAYED'].includes(ack.outcome) || !ack.resultIds?.length || ('id' in operation && ack.resultIds[0] !== operation.id)) {
         throw Object.assign(new Error('Serverns kvittens saknas. Sparandet ligger kvar för ett nytt försök.'), { code: 'SYNC_RESPONSE_INCOMPLETE' });
       }
       useOfflineStore.getState().removePendingEntries([row.localId]);
@@ -50,12 +60,14 @@ export function dispatchTimeWrite(row: PendingEntry): Promise<TimeWriteAck> {
     } catch (error) {
       const err = error as Error & { status?: number; code?: string };
       const retryable = !err.status || err.status >= 500 || [408, 429].includes(err.status);
+      const rejectedCopy = row.write?.operation === 'COPY_DAY' && (err.status === 400 || err.status === 409)
+        && copyRejections.has(err.code || '');
       const attempts = (row.attempts || 0) + 1;
       useOfflineStore.getState().updateOperation(row.localId, {
         syncError: retryable ? 'Sparandet är inte bekräftat. Appen försöker igen med samma sparnyckel.' : err.message,
         syncErrorCode: err.code || (retryable ? 'SYNC_CONFIRMATION_MISSING' : 'WRITE_REJECTED'),
         retryable, attempts, retryAt: retryable ? Date.now() + Math.min(30000, 2000 * 2 ** Math.min(attempts, 4)) : undefined,
-        mayHaveCommitted: row.mayHaveCommitted || retryable,
+        mayHaveCommitted: !rejectedCopy && (row.mayHaveCommitted || retryable),
       });
       throw error;
     }

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Prisma, type PrismaClient, type TimeEntryWriteRequest } from '@prisma/client';
 import { z } from 'zod';
-import { dateOnlySchema, getWeekEndUtc, getWeekStartUtc, toDateKey } from './dateOnly.js';
+import { dateOnlySchema, endOfUtcDay, getWeekEndUtc, getWeekStartUtc, toDateKey } from './dateOnly.js';
 import { createOfflineTimeEntryPayloadHash } from './offlineSync.js';
 import { enqueueTimeEntryChanged } from './obsidianSync.js';
 import { buildWeekVacationRows } from './weekVacation.js';
@@ -23,6 +23,14 @@ export const vacationInputSchema = z.object({
   weekStart: dateOnlySchema, userId: z.string().uuid().optional(),
   hoursPerDay: z.number().positive().max(24).default(8), requestKey: z.string().uuid().optional(),
 });
+const rowVersion = z.object({ id: z.string().uuid(), revision: z.number().int().positive() }).strict();
+export const copyDayInputSchema = z.object({
+  userId: z.string().uuid(), sourceDate: dateOnlySchema, date: dateOnlySchema,
+  rows: z.array(rowVersion.extend({ hours: timeEntryInputSchema.shape.hours })).min(1).max(100),
+  targetRows: z.array(rowVersion),
+}).strict().refine(input => input.sourceDate instanceof Date && input.date instanceof Date &&
+  input.sourceDate.getTime() !== input.date.getTime(), 'Välj två olika dagar')
+  .refine(input => new Set(input.rows.map(row => row.id)).size === input.rows.length, 'Varje rad får bara väljas en gång');
 type Input = z.infer<typeof timeEntryInputSchema>;
 type Actor = { id: string; companyId: string; role: string };
 type Tx = Prisma.TransactionClient;
@@ -45,7 +53,7 @@ function assertWriter(actor: Actor) {
 function targetUser(actor: Actor, userId?: string, currentUserId?: string) {
   return actor.role === 'EMPLOYEE' ? actor.id : (userId || currentUserId || actor.id);
 }
-function intentHash(operation: Operation, id: string | null, revision: number | undefined, payload: object) {
+function intentHash(operation: Operation | 'COPY_DAY', id: string | null, revision: number | undefined, payload: object) {
   // Hash the request, never mutable database defaults. Omitted patch fields must
   // remain distinct from explicit nulls. Zod has already removed unknown fields.
   const normalized = Object.fromEntries(Object.entries(payload).filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b)));
@@ -228,6 +236,59 @@ export function createTimeEntryWriteService(db: PrismaClient) {
         await tx.auditLog.create({ data: { userId: actor.id, action: 'DELETE', entityType: 'TimeEntry', entityId: id, oldValue: JSON.stringify({ date: current.date, hours: current.hours, revision }) } });
         await emit(tx, actor, 'DELETE', current);
         return { entries: [], attachments: current.attachments };
+      });
+    },
+
+    async copyDay(actor: Actor, input: z.infer<typeof copyDayInputSchema>, key: string) {
+      const { userId, sourceDate, date, rows, targetRows } = input;
+      if (targetUser(actor, userId) !== userId) throw new TimeWriteError(403, 'FORBIDDEN', 'Du kan bara kopiera din egen tid.');
+      // The order of the selection determines resultIds. Existing rows are a set.
+      const hash = intentHash('COPY_DAY', null, undefined, {
+        userId, sourceDate, date, rows: rows.map(row => [row.id, row.revision, row.hours]),
+        targetRows: targetRows.map(row => [row.id, row.revision]).sort(),
+      });
+      const ids = rows.map(() => randomUUID());
+      // One CREATE receipt can represent multiple new rows. The COPY_DAY hash
+      // isolates this intent from individual creates with the same key.
+      return execute(actor, 'CREATE', key, hash, ids, 1, async (tx) => {
+        const owner = { userId, user: { companyId: actor.companyId, active: true } };
+        const sources = await tx.timeEntry.findMany({
+          where: { ...owner, id: { in: rows.map(row => row.id) }, date: { gte: sourceDate, lte: endOfUtcDay(sourceDate) } },
+          select: { id: true, revision: true, projectId: true, activityId: true, billable: true },
+        });
+        const byId = new Map(sources.map(row => [row.id, row]));
+        if (sources.length !== rows.length || rows.some(row => byId.get(row.id)?.revision !== row.revision)) {
+          throw new TimeWriteError(409, 'COPY_SOURCE_CHANGED', 'En vald tidrad har ändrats eller är inte tillgänglig. Hämta raderna igen.');
+        }
+        await assertTimeWeekEditable(tx, userId, date);
+        const current = await tx.timeEntry.findMany({
+          where: { ...owner, date: { gte: date, lte: endOfUtcDay(date) } },
+          select: { id: true, revision: true, hours: true },
+        });
+        // A second tab with a new key must not silently add an already saved copy.
+        const expected = new Map(targetRows.map(row => [row.id, row.revision]));
+        if (current.length !== expected.size || current.some(row => expected.get(row.id) !== row.revision)) {
+          throw new TimeWriteError(409, 'COPY_TARGET_CHANGED', 'Dagen har ändrats sedan du granskade den. Kontrollera befintlig tid innan du kopierar igen.');
+        }
+        const total = [...current, ...rows].reduce((sum, row) => sum + row.hours, 0);
+        if (total > 24 + 1e-9) throw new TimeWriteError(400, 'COPY_DAY_LIMIT', 'Dagen kan ha högst 24 timmar efter kopiering.');
+
+        const entries = [];
+        for (const [index, row] of rows.entries()) {
+          const { projectId, activityId, billable } = byId.get(row.id)!;
+          const data = { userId, date, projectId, activityId, billable, hours: row.hours };
+          const activity = await validateReferences(tx, actor, data);
+          if (activity.category === 'ABSENCE') throw new TimeWriteError(400, 'COPY_ABSENCE', 'Frånvaro måste rapporteras separat.');
+          const entry = await tx.timeEntry.create({ data: {
+            ...data, id: ids[index], status: 'SUBMITTED', submittedAt: new Date(),
+          }, include: relations });
+          await tx.auditLog.create({ data: { userId: actor.id, action: 'CREATE', entityType: 'TimeEntry', entityId: entry.id,
+            newValue: JSON.stringify({ ...data, copiedFrom: row.id }) } });
+          await emit(tx, actor, 'CREATE', entry);
+          entries.push(entry);
+        }
+        await upsertSubmittedWeekLock(tx, userId, getWeekStartUtc(date));
+        return { entries };
       });
     },
 

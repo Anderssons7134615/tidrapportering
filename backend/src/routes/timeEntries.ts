@@ -13,7 +13,7 @@ import { deleteAttachmentFiles } from '../lib/attachments.js';
 import { requireRoles } from '../lib/authorization.js';
 import { isAccountant } from '../lib/safety.js';
 import { toEmployeeTimeEntry } from '../lib/timeEntrySafety.js';
-import { createTimeEntryWriteService, timeEntryInputSchema, writeMetadataSchema, vacationInputSchema, TimeWriteError } from '../lib/timeEntryWrites.js';
+import { createTimeEntryWriteService, timeEntryInputSchema, writeMetadataSchema, vacationInputSchema, copyDayInputSchema, TimeWriteError } from '../lib/timeEntryWrites.js';
 import {
   dateOnlySchema,
   endOfUtcDay,
@@ -508,12 +508,14 @@ const timeEntryRoutes: FastifyPluginAsync = async (fastify) => {
       z.object({ operation: z.literal('UPDATE'), requestKey: z.string().uuid(), id: z.string().uuid(), revision: z.number().int().positive(), payload: timeEntryInputSchema.partial() }),
       z.object({ operation: z.literal('DELETE'), requestKey: z.string().uuid(), id: z.string().uuid(), revision: z.number().int().positive() }),
       z.object({ operation: z.literal('WEEK_VACATION'), requestKey: z.string().uuid(), payload: vacationInputSchema.omit({ requestKey: true }) }),
+      z.object({ operation: z.literal('COPY_DAY'), requestKey: z.string().uuid(), payload: copyDayInputSchema }),
     ]);
     try {
       const body = schema.parse(request.body);
       const result = body.operation === 'CREATE' ? await writes.create(request.user, body.payload, body.requestKey)
         : body.operation === 'UPDATE' ? await writes.update(request.user, body.id, body.payload, body.revision, body.requestKey)
         : body.operation === 'DELETE' ? await writes.remove(request.user, body.id, body.revision, body.requestKey)
+        : body.operation === 'COPY_DAY' ? await writes.copyDay(request.user, body.payload, body.requestKey)
         : await writes.vacation(request.user, { ...body.payload, requestKey: body.requestKey });
       deleteAttachmentFiles(result.attachments, fastify.log);
       return { ...acknowledgement(result, request.user.role, body.requestKey), operation: body.operation,

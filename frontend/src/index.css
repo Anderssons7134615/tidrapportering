@@ -295,18 +295,23 @@
     @apply border-t border-graphite-200 px-5 py-4;
   }
 
-  html:has(dialog[open] :is(#project-form, #register-form)) {
+  html:has(dialog[open] :is(#project-form, #register-form, #copy-day)) {
     overflow: hidden;
   }
 
-  .dialog-surface:has(#project-form, #register-form) {
+  .dialog-surface:has(#project-form, #register-form, #copy-day) {
     margin-block: auto;
     overflow-wrap: anywhere;
     scroll-padding-bottom: 6rem;
   }
 
-  .dialog-surface:has(#project-form, #register-form) .dialog-footer {
+  .dialog-surface:has(#project-form, #register-form, #copy-day) .dialog-footer {
     @apply sticky bottom-0 bg-white px-3 py-3 sm:px-5 sm:py-4;
+  }
+
+  .dialog-surface:has(#copy-day) { scroll-padding-bottom: 10rem; }
+  @media (max-height: 480px) {
+    .dialog-surface:has(#copy-day) .dialog-footer { position: static; }
   }
 
   .text-link {

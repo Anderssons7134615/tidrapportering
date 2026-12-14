@@ -14,6 +14,8 @@ import { useHaptic } from '../hooks/useHaptic';
 import { AppShell, Button, DataList, DataRow, FormField, TaskSection } from '../components/ui/design';
 import { QueryError } from '../components/ui/QueryError';
 import { ProjectPicker } from '../components/ProjectPicker';
+import { CopyDayDialog } from '../components/CopyDayDialog';
+import { timeReturnPath, todayInStockholm, validDateKey } from '../utils/timeLinks';
 import { formatHours, getDisabledReason, parseDateOnlyLocal, parseSwedishNumber, toDateInputValue } from '../utils/format';
 import { referenceQueryCache } from '../utils/referenceQuery';
 import type { Activity, ProjectOption, User } from '../types';
@@ -48,7 +50,7 @@ function writeReferenceCache(key: string, value: unknown) {
 
 export default function TimeEntry() {
   const [searchParams] = useSearchParams();
-  return <TimeEntryForm key={`${searchParams.get('id') || ''}:${searchParams.get('pending') || ''}:${searchParams.get('projectId') || ''}:${searchParams.get('projectId') ? searchParams.get('date') || '' : ''}`} />;
+  return <TimeEntryForm key={searchParams.toString()} />;
 }
 
 function TimeEntryForm() {
@@ -60,14 +62,25 @@ function TimeEntryForm() {
   const { trigger: haptic } = useHaptic();
   const canReportForOthers = user?.role === 'ADMIN' || user?.role === 'SUPERVISOR';
   const entryId = searchParams.get('id');
-  const returnTo = searchParams.get('return');
+  const returnTo = timeReturnPath(searchParams.get('return'));
+  const returnLabel = returnTo?.startsWith('/projects/') ? 'Tillbaka till projektet'
+    : returnTo?.startsWith('/approval') ? 'Tillbaka till attest'
+    : returnTo?.startsWith('/team-week') ? 'Tillbaka till teamveckan' : 'Tillbaka till veckan';
   const isEditMode = Boolean(entryId);
 
-  const [date, setDate] = useState(searchParams.get('date') || format(new Date(), 'yyyy-MM-dd'));
+  const requestedDate = searchParams.get('date') || todayInStockholm();
+  const [date, setDate] = useState(validDateKey(requestedDate) ? requestedDate : '');
+  const [copyOpen, setCopyOpen] = useState(false);
+  const copyTrigger = useRef<HTMLButtonElement>(null);
+  const closeCopy = () => {
+    setCopyOpen(false);
+    window.requestAnimationFrame(() => copyTrigger.current?.focus({ preventScroll: true }));
+  };
   const [projectId, setProjectId] = useState('');
-  const plannedProjectId = useRef(!entryId && !searchParams.get('pending') ? searchParams.get('projectId') : null);
+  const requestedProject = !entryId && !searchParams.get('pending') ? searchParams.get('projectId') : null;
+  const initialProject = useRef(requestedProject);
   const [activityId, setActivityId] = useState('');
-  const [selectedUserId, setSelectedUserId] = useState(searchParams.get('userId') || '');
+  const [selectedUserId, setSelectedUserId] = useState(canReportForOthers ? searchParams.get('userId') || '' : '');
   const [hours, setHours] = useState('');
   const [note, setNote] = useState('');
   const [billable, setBillable] = useState(true);
@@ -128,9 +141,9 @@ function TimeEntryForm() {
     ...referenceQueryCache(() => readReferenceCache<ProjectOption[]>(projectsCacheKey)),
   });
   useEffect(() => {
-    const requested = plannedProjectId.current;
+    const requested = initialProject.current;
     if (!requested || projectsFetching || projectsFailed || !projects) return;
-    plannedProjectId.current = null;
+    initialProject.current = null;
     if (projects.some(project => project.id === requested)) setProjectId(current => current || requested);
   }, [projects, projectsFetching, projectsFailed]);
   const {
@@ -149,15 +162,10 @@ function TimeEntryForm() {
     enabled: canReportForOthers,
     ...referenceQueryCache(() => readReferenceCache<User[]>(usersCacheKey)),
   });
-  const yesterdayDate = date ? parseDateOnlyLocal(date) : new Date();
+  const yesterdayDate = parseDateOnlyLocal(todayInStockholm());
   yesterdayDate.setDate(yesterdayDate.getDate() - 1);
   const yesterday = toDateInputValue(yesterdayDate);
   const selectedDateLabel = date ? format(parseDateOnlyLocal(date), 'EEEE d MMMM', { locale: sv }) : 'Välj datum';
-  const { refetch: fetchYesterday } = useQuery({
-    queryKey: ['copy-yesterday', yesterday, effectiveListUserId],
-    queryFn: () => timeEntriesApi.list({ from: yesterday, to: yesterday, userId: effectiveListUserId }),
-    enabled: false,
-  });
   const {
     data: existingEntry,
     isLoading: isLoadingEntry,
@@ -176,7 +184,7 @@ function TimeEntryForm() {
       to: date,
       userId: effectiveListUserId,
     }),
-    enabled: !isEditMode && (!canReportForOthers || Boolean(effectiveListUserId)),
+    enabled: !isEditMode && validDateKey(date) && (!canReportForOthers || Boolean(effectiveListUserId)),
   });
 
   useEffect(() => {
@@ -275,6 +283,7 @@ function TimeEntryForm() {
   const selectedActivity = activities?.find((item) => item.id === activityId);
   const projectRequired = !selectedActivity || !['ABSENCE', 'INTERNAL'].includes(selectedActivity.category);
   const disabledReason = getDisabledReason([
+    [!validDateKey(date), 'Ange ett giltigt datum'],
     [!activityId, 'Välj aktivitet'],
     [projectRequired && !projectId, 'Välj projekt'],
     [!hours || !Number.isFinite(hoursNumber) || hoursNumber <= 0, 'Ange antal timmar större än 0'],
@@ -294,20 +303,13 @@ function TimeEntryForm() {
     setHours(String(Math.max(current + delta, 0)).replace('.', ','));
   };
 
-  const copyYesterday = async () => {
-    const result = await fetchYesterday();
-    const first = result.data?.[0];
-    if (!first) {
-      toast.error('Hittade ingen tidrad från gårdagen');
-      return;
-    }
-    setProjectId(first.projectId || '');
-    setActivityId(first.activityId);
-    setHours(String(first.hours).replace('.', ','));
-    setNote(first.note || '');
-    setBillable(first.billable);
-    toast.success('Kopierade gårdagens första tidrad');
-  };
+  const copyUserId = effectiveListUserId || user?.id;
+  const copyUser = copyUserId === user?.id ? user : users?.find(person => person.id === copyUserId && person.active && person.role !== 'ACCOUNTANT');
+  const pendingCopy = pendingEntries.some(row => ownsOperation(row) && row.write?.operation === 'COPY_DAY'
+    && row.write.payload.date === date && row.write.payload.userId === copyUserId);
+  const copyBlocked = !validDateKey(date) ? 'Välj datum för att kopiera.' : pendingCopy ? 'En kopiering till den här dagen väntar på besked.'
+    : !isOnline ? 'Anslut till nätet för att hämta rader att kopiera.'
+    : !projects || !activities || !copyUser ? 'Kopiering kräver tillgängliga projekt, aktiviteter och en vald person.' : null;
 
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -355,8 +357,21 @@ function TimeEntryForm() {
       <div className="mx-auto max-w-4xl space-y-4">
         <header className="flex flex-wrap items-center justify-between gap-x-3 border-b border-graphite-200 pb-2">
           <h1 className="page-title">{isEditMode ? 'Redigera tidrad' : 'Rapportera tid'}</h1>
-          {!isEditMode && <Link to={defaultReturnUrl} className="text-link inline-flex min-h-11 items-center">Tillbaka till veckan</Link>}
+          {!isEditMode && <Link to={defaultReturnUrl} className="text-link inline-flex min-h-11 items-center">{returnLabel}</Link>}
         </header>
+
+        {copyOpen && copyUser && projects && activities && <CopyDayDialog
+          userId={copyUser.id} userName={copyUser.name} date={date} projectId={projectId}
+          projects={projects} activities={activities} onClose={closeCopy}
+          onSaved={(message, confirmed) => {
+            closeCopy();
+            if (!confirmed) { toast(message); return; }
+            haptic('success');
+            toast.success(message);
+            invalidate();
+            if (!hours && !note && !startTime && !endTime && !activityId) navigate(defaultReturnUrl);
+          }}
+        />}
 
         {pending && <TaskSection title="Sparandet ligger kvar på enheten">
           <p role="status" className="text-sm">{pending.syncError || 'Väntar på kvittens från servern. Skicka inte en ny kopia.'}</p>
@@ -392,21 +407,24 @@ function TimeEntryForm() {
                 <div className={isEditMode ? '' : 'grid grid-cols-[minmax(0,1fr)_auto_auto] gap-2'}>
                   <input id="time-entry-date" type="date" value={date} onChange={(event) => setDate(event.target.value)} className="input min-w-0" required />
                   {!isEditMode && <>
-                    <button type="button" onClick={() => setDate(format(new Date(), 'yyyy-MM-dd'))} className="btn-secondary !px-2">Idag</button>
+                    <button type="button" onClick={() => setDate(todayInStockholm())} className="btn-secondary !px-2">Idag</button>
                     <button type="button" onClick={() => setDate(yesterday)} className="btn-secondary !px-2">Igår</button>
                   </>}
                 </div>
                 {!isEditMode && <div className="flex flex-wrap items-center justify-between gap-x-2">
-                  <p className="text-xs text-graphite-600">{date && format(parseDateOnlyLocal(date), 'eeee', { locale: sv })} · {dailyEntries?.length ? `${formatHours(dailyTotal)} rapporterat på dagen` : 'Ingen tid rapporterad ännu'}</p>
-                  <button type="button" onClick={copyYesterday} className="text-link inline-flex min-h-11 min-w-11 items-center gap-1.5 text-xs">
-                    <Copy className="h-3.5 w-3.5" aria-hidden="true" /> Kopiera gårdagen
+                  <p className="text-xs text-graphite-600">{selectedDateLabel}{dailyEntries && ` · ${formatHours(dailyTotal)} rapporterat`}</p>
+                  <button type="button" ref={copyTrigger} onClick={() => setCopyOpen(true)} disabled={Boolean(copyBlocked)} aria-haspopup="dialog" className="text-link inline-flex min-h-11 min-w-11 items-center gap-1.5 disabled:text-graphite-500">
+                    <Copy className="h-4 w-4" aria-hidden="true" /> Kopiera från dag
                   </button>
+                  {copyBlocked && <p className="w-full text-xs text-graphite-600">{copyBlocked}</p>}
                 </div>}
                 {isEditMode && <p className="mt-1 text-xs font-medium text-graphite-500">{selectedDateLabel}</p>}
               </FormField>
               <div>
                 <FormField label="Projekt" controlId="time-entry-project">
                   <ProjectPicker id="time-entry-project" projects={projects || []} value={projectId} onChange={setProjectId} required={projectRequired} />
+                  {requestedProject && !projectId && projects && !projectsFetching && !projectsFailed && !projects.some(item => item.id === requestedProject) &&
+                    <p role="alert" className="mt-1 text-sm text-amber-800">Projektet är arkiverat eller inte tillgängligt. Välj ett aktivt projekt.</p>}
                 </FormField>
                 <div className="flex flex-wrap items-center justify-between gap-x-2" aria-live="polite">
                   <div className="min-w-0 text-xs font-medium">
@@ -546,7 +564,7 @@ function TimeEntryForm() {
                         {entry.activity?.name}{entry.note ? ` · ${entry.note}` : ''}
                       </p>
                     </div>
-                    <span className="shrink-0 text-sm font-black text-primary-800">{entry.hours} h</span>
+                    <span className="shrink-0 text-sm font-bold tabular-nums text-primary-800">{formatHours(entry.hours)}</span>
                   </DataRow>
                 </Link>
               ))}

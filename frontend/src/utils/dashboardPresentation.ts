@@ -1,4 +1,5 @@
 import type { DashboardActionItem } from '../types';
+import { reportDayUrl, type missingReportingDays } from './timeLinks.ts';
 
 const stockholmWeekday = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Europe/Stockholm',
@@ -36,7 +37,7 @@ export function buildDashboardActionRows({
   approvalReminderCount,
 }: {
   isManager: boolean;
-  missingWeekdays: string[];
+  missingWeekdays: ReturnType<typeof missingReportingDays>;
   pendingWeeks: string[];
   approvalReminderCount: number;
 }): DashboardActionItem[] {
@@ -61,13 +62,13 @@ export function buildDashboardActionRows({
   }
 
   const rows: DashboardActionItem[] = [];
-  if (missingWeekdays.length) {
+  for (const day of missingWeekdays) {
     rows.push({
-      id: 'employee-missing-time',
-      title: 'Komplettera veckan',
-      description: `Saknas: ${missingWeekdays.join(', ')}.`,
+      id: `employee-missing-${day.date}`,
+      title: `Fyll i ${day.label}`,
+      description: 'Ingen tid rapporterad.',
       tone: 'yellow',
-      to: '/time-entry',
+      to: reportDayUrl(day.date, day.weekStart),
     });
   }
   if (pendingWeeks.length) {

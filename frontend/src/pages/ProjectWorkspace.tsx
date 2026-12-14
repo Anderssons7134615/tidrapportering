@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, ArrowUpRight, CheckSquare, ChevronRight, Edit2, FolderKanban, MessageSquareText, Plus, Search } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, CheckSquare, ChevronRight, Clock, Edit2, FolderKanban, MessageSquareText, Plus, Search } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { projectTasksApi, projectsApi, usersApi } from '../services/api';
 import { useAuthStore } from '../stores/authStore';
@@ -13,6 +13,7 @@ import { ProjectDialog } from '../components/ProjectDialog';
 import { QueryError } from '../components/ui/QueryError';
 import { ListSkeleton } from '../components/ui/Skeleton';
 import { formatDate, formatHours } from '../utils/format';
+import { todayInStockholm } from '../utils/timeLinks';
 import { refreshProjectQueries } from '../utils/projectQueries';
 import './ProjectWorkspace.css';
 import { TaskDialog } from '../components/TaskDialog';
@@ -167,6 +168,10 @@ export default function ProjectWorkspace() {
             </div>
             <div className="flex flex-wrap items-center gap-2"><StatusBadge label={selected.active ? statusLabel[selected.status] : 'Arkiverad'} tone={selected.active ? statusTone[selected.status] : 'gray'} />{selected.site && <span className="text-xs text-graphite-600 [overflow-wrap:anywhere]">{selected.site}</span>}</div>
             {!selected.active && <p className="text-sm text-graphite-600">Arkiverat projekt. Historiken är bevarad. Återställ via Hantera och arkivera om arbetet ska fortsätta.</p>}
+            {selected.active && (manager || user?.role === 'EMPLOYEE') && <Link
+              to={`/time-entry?${new URLSearchParams({ date: todayInStockholm(), projectId: selected.id, return: path(selected.id, tab) })}`}
+              className="btn-primary w-full justify-center"
+            ><Clock size={17} aria-hidden="true" />Rapportera tid här</Link>}
             <section className="workspace-hours" aria-label="Projektets timmar">
               {selected.hours.reported !== null && <div><strong>{formatHours(selected.hours.reported)}</strong><span>rapporterat</span></div>}
               <div><strong>{selected.hours.approved !== null ? formatHours(selected.hours.approved) : '—'}</strong><span>{selected.hours.approved !== null ? 'attesterat' : 'projekttimmar dolda'}</span></div>

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { missingReportingDays, timeReturnPath, validDateKey } from '../src/utils/timeLinks.ts';
 import {
   buildDashboardActionRows,
   getDashboardApprovalReminderCount,
@@ -91,7 +92,7 @@ test('medarbetarens primära handling och prioriteringar innehåller aldrig atte
   });
   const rows = buildDashboardActionRows({
     isManager: false,
-    missingWeekdays: ['Tor'],
+    missingWeekdays: [{ date: '2026-09-03', label: 'torsdag 3 sep.', weekStart: '2026-08-31' }],
     pendingWeeks: ['2026-08-24'],
     approvalReminderCount: primary.approvalReminderCount,
     riskCount: 2,
@@ -100,4 +101,26 @@ test('medarbetarens primära handling och prioriteringar innehåller aldrig atte
 
   assert.equal(primary.to, '/time-entry');
   assert.equal(rows.some((row) => row.to === '/approval'), false);
+});
+
+test('every missing weekday links to its own date and the right week, including a year boundary', () => {
+  const missing = missingReportingDays('2026-12-28', new Set(['2026-12-28']), new Date('2026-12-31T23:01:00Z'));
+  const rows = buildDashboardActionRows({ isManager: false, missingWeekdays: missing, approvalReminderCount: 0, pendingWeeks: [] });
+  assert.deepEqual(rows.map(row => new URL(row.to, 'http://localhost').searchParams.get('date')),
+    ['2026-12-29', '2026-12-30', '2026-12-31', '2027-01-01']);
+  assert.ok(rows.every(row => new URL(row.to, 'http://localhost').searchParams.get('return') === '/week?date=2026-12-28'));
+  assert.match(rows[0].title, /Fyll i tisdag 29 dec/);
+  assert.equal(missingReportingDays('2026-12-07', new Set(), new Date('2026-12-08T22:59:59Z')).length, 2);
+  assert.equal(missingReportingDays('2026-12-07', new Set(), new Date('2026-12-12T10:00:00Z')).length, 5);
+});
+
+test('time reports reject rolled-over dates and foreign return destinations', () => {
+  assert.equal(validDateKey('2026-02-29'), false);
+  assert.equal(validDateKey('2028-02-29'), true);
+  for (const unsafe of ['//example.com', '/projects/../profile', 'https://example.com', '/week-other', '/projects/']) {
+    assert.equal(timeReturnPath(unsafe), null);
+  }
+  for (const path of ['/approval', '/team-week?date=2026-12-07', '/projects/p-1?tab=hours&q=A%26B', '/week?date=2026-12-07']) {
+    assert.equal(timeReturnPath(path), path);
+  }
 });

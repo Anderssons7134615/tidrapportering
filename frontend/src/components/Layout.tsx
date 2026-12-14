@@ -153,10 +153,10 @@ export default function Layout() {
         <div ref={syncWarningRef} className="border-b border-amber-200 bg-amber-50 px-4 py-3" role="alert">
           <div className="mx-auto flex max-w-[96rem] flex-col gap-2 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between">
             <p>
-              <span className="font-semibold">{syncIssues.length} sparade ändringar behöver följas upp.</span>{' '}
+              <span className="font-semibold">{syncIssues.length === 1 ? '1 sparad ändring' : `${syncIssues.length} sparade ändringar`} behöver följas upp.</span>{' '}
               {legacySyncIssues.length > 0
                 ? 'Äldre sparade rader synkas inte automatiskt. Hämta dem först och jämför sedan med rapporterad tid, så att inget dubbleras.'
-                : syncIssues[0]?.syncError}
+                : syncIssues[0]?.write?.operation === 'COPY_DAY' ? 'Se kopieringen nedan.' : syncIssues[0]?.syncError}
             </p>
             <div className="flex flex-wrap gap-2">
               {legacySyncIssues.length > 0 && (
@@ -259,7 +259,7 @@ function MobileNavLink({ item, active }: { item: NavigationItem; active: boolean
 }
 
 function TopStatus({ isOnline, pendingEntries, userName, onLogout }: { isOnline: boolean; pendingEntries: number; userName?: string; onLogout: () => void }) {
-  return <div className="top-status flex shrink-0 items-center gap-2 sm:gap-4"><span className={`inline-flex items-center gap-1.5 text-xs font-medium ${isOnline ? 'text-graphite-500' : 'text-amber-800'}`} role="status" aria-label={`${isOnline ? 'Ansluten' : 'Offline'}${pendingEntries ? `, ${pendingEntries} ändringar väntar på synkning` : ''}`}>
+  return <div className="top-status flex shrink-0 items-center gap-2 sm:gap-4"><span className={`inline-flex items-center gap-1.5 text-xs font-medium ${isOnline ? 'text-graphite-500' : 'text-amber-800'}`} role="status" aria-label={`${isOnline ? 'Ansluten' : 'Offline'}${pendingEntries ? `, ${pendingEntries} ${pendingEntries === 1 ? 'ändring' : 'ändringar'} väntar på synkning` : ''}`}>
     {isOnline ? <Wifi size={15} aria-hidden="true" /> : <WifiOff size={15} aria-hidden="true" />}<span className="hidden md:inline">{isOnline ? 'Ansluten' : 'Offline'}</span>{pendingEntries > 0 && <span className="font-semibold text-amber-800">{pendingEntries}</span>}
   </span><span className="hidden max-w-40 truncate text-xs font-medium text-graphite-800 lg:block">{userName}</span>{userName && <span className="hidden lg:inline-flex"><IdentityMark name={userName} person /></span>}<button onClick={onLogout} className="icon-button" title="Logga ut" aria-label="Logga ut"><LogOut size={18} aria-hidden="true" /></button></div>;
 }

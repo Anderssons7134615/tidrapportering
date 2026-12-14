@@ -11,7 +11,7 @@ const clients = [], originalFetch = globalThis.fetch;
 const user = { id: 'u1', name: 'Testperson', companyId: 'c1', companyName: 'Testbolag', role: 'ADMIN', active: true };
 const project = { id: 'p1', code: '0042', name: 'Montageprojekt', active: true, customer: { id: 'c1', name: 'Testkund' } };
 const activity = { id: 'a1', name: 'Montage', active: true, category: 'WORK', billableDefault: true };
-const timeKeys = [['timeEntries', 'day', '2026-10-05'], ['timeEntry', 'e1'], ['week', '2026-10-05'], ['week', '2026-10-12'], ['weekLocks'], ['weekDetails', 'w1'], ['team-week-summary', '2026-10-05'], ['report', 'payroll', '2026-10'], ['copy-yesterday', '2026-10-05']];
+const timeKeys = [['timeEntries', 'day', '2026-10-05'], ['timeEntry', 'e1'], ['week', '2026-10-05'], ['week', '2026-10-12'], ['weekLocks'], ['weekDetails', 'w1'], ['team-week-summary', '2026-10-05'], ['report', 'payroll', '2026-10']];
 const projectKeys = [['project', 'p1', 'summary'], ['projects', 'options', 'active', 'u1'], ['project-control'], ['project-portfolio'], ['dashboard', 'details']];
 
 before(async () => {
@@ -185,7 +185,7 @@ test('existing offline v2 rows and inventory retry payload survive shell mount a
   await offline.useOfflineStore.persist.rehydrate();
   offline.useOfflineStore.setState({ isOnline: false });
   const { view } = setup(() => React.createElement('h1', null, 'Testvy'), { shell: true });
-  assert.ok(view.getAllByLabelText('Offline, 1 ändringar väntar på synkning').length);
+  assert.ok(view.getAllByLabelText('Offline, 1 ändring väntar på synkning').length);
   fireEvent.click(view.getByRole('button', { name: 'Meny', exact: true }));
   fireEvent.keyDown(document, { key: 'Escape' });
   cleanup();
@@ -565,7 +565,186 @@ test('an unchanged checkbox in an older user dialog does not overwrite a newer p
   assert.equal(allowed, false);
 });
 
-test('planned date and active project prefill the existing time form without auto-saving', async () => {
+test('missing-day shortcuts preserve an employee selected by the supervisor and disappear after approval', async () => {
+  for (const status of ['SUBMITTED', 'APPROVED']) {
+    const { view } = setup(WeekView, { path: '/week?date=2025-01-08&userId=u2', handler: () => ({
+      entries: [], summary: { totalHours: 0 }, weekLock: { status, userId: 'u2' },
+    }) });
+    await view.findByRole('heading', { name: 'Vecka 2' });
+    const links = view.queryAllByRole('link', { name: /^Fyll i tisdag/ });
+    if (status === 'SUBMITTED') {
+      const url = new URL(links[0].getAttribute('href'), 'http://localhost');
+      assert.equal(url.searchParams.get('date'), '2025-01-07');
+      assert.equal(url.searchParams.get('userId'), 'u2');
+      assert.equal(url.searchParams.get('return'), '/week?date=2025-01-06&userId=u2');
+    } else assert.equal(view.queryAllByRole('link', { name: /Fyll i|Rapportera|Lägg till tid/ }).length, 0);
+    cleanup();
+  }
+});
+
+const sourceEntry = { userId: 'u2', date: '2026-10-08', revision: 3, projectId: 'p1', project, activityId: 'a1', activity, hours: 4.5,
+  startTime: '07:00', endTime: '11:30', note: 'Privat anteckning', gpsLat: 55, billable: true, attachments: [{ id: 'secret' }] };
+const sources = [
+  { ...sourceEntry, id: 'r1' },
+  { ...sourceEntry, id: 'r2', hours: 2.75, billable: false },
+  { ...sourceEntry, id: 'r3', hours: 0.75 },
+  { ...sourceEntry, id: 'absence', activityId: 'a2', activity: { ...activity, category: 'ABSENCE', name: 'Semester' }, hours: 1 },
+  { ...sourceEntry, id: 'archived', projectId: 'unavailable', hours: 1 },
+  { ...sourceEntry, id: 'other', userId: 'u3' },
+];
+function setupCopy({ status = 'SUBMITTED', target = [] } = {}) {
+  const calls = [], writes = [];
+  offline.useOfflineStore.setState({ isOnline: true, pendingEntries: [] });
+  const result = setup(TimeEntry, { path: '/time-entry?date=2026-10-06&userId=u2&return=%2Fweek%3Fdate%3D2026-10-05%26userId%3Du2', handler: (url, options) => {
+    if (url.pathname === '/api/projects/options') return [project];
+    if (url.pathname === '/api/activities') return [activity, { ...activity, id: 'a2', category: 'ABSENCE', name: 'Semester' }];
+    if (url.pathname === '/api/users') return [user, { ...user, id: 'u2', name: 'Provperson' }];
+    if (url.pathname === '/api/time-entries/operations') {
+      const operation = JSON.parse(options.body); writes.push(operation);
+      return { operation: 'COPY_DAY', requestKey: operation.requestKey, outcome: 'CREATED', resultIds: ['new1', 'new2'] };
+    }
+    calls.push(url);
+    if (url.pathname === '/api/time-entries/week/2026-10-05') return { entries: [...sources, ...target], weekLock: { status }, summary: { totalHours: 32 } };
+    if (url.pathname === '/api/time-entries') return url.searchParams.get('from') === '2026-08-03' ? [{ ...sourceEntry, id: 'old', date: '2026-08-03' }] : [];
+  } });
+  return { ...result, calls, writes };
+}
+async function openCopy(view) {
+  const trigger = view.getByRole('button', { name: 'Kopiera från dag' });
+  await waitFor(() => assert.equal(trigger.disabled, false));
+  fireEvent.click(trigger);
+  return within(await view.findByRole('dialog'));
+}
+
+test('copy day selects rows, edits decimal hours, reviews totals and confirms just one group for the selected person', async () => {
+  const { view, calls, writes, router } = setupCopy();
+  const dialog = await openCopy(view);
+  const checks = await dialog.findAllByRole('checkbox');
+  assert.equal(checks.length, 3);
+  assert.equal(dialog.queryAllByText('Privat anteckning').length, 0);
+  assert.equal(dialog.getByLabelText('Hämta rader från').value, '2026-10-08');
+  const inputs = dialog.getAllByRole('textbox');
+  fireEvent.click(checks[1]);
+  assert.equal(inputs[1].disabled, true);
+  const next = dialog.getByRole('button', { name: 'Granska tisdag' });
+  for (const hours of ['0', '1e1', 'abc', '24', '2,002']) {
+    fireEvent.change(inputs[0], { target: { value: hours } });
+    assert.equal(next.disabled, true);
+  }
+  fireEvent.change(inputs[0], { target: { value: '6,25' } });
+  fireEvent.click(next);
+  assert.ok(dialog.getByText('39 h'));
+  fireEvent.click(dialog.getByRole('button', { name: 'Ändra rader' }));
+  assert.equal(dialog.getAllByRole('textbox')[0].value, '6,25');
+  assert.equal(dialog.getAllByRole('checkbox')[1].checked, false);
+  assert.equal(writes.length, 0);
+  assert.ok(calls.every(url => url.searchParams.get('userId') === 'u2'));
+  fireEvent.click(dialog.getByRole('button', { name: 'Granska tisdag' }));
+  const save = dialog.getByRole('button', { name: 'Spara 7 h' });
+  fireEvent.click(save); fireEvent.click(save);
+  await waitFor(() => assert.equal(router.state.location.pathname, '/week'));
+  assert.equal(router.state.location.search, '?date=2026-10-05&userId=u2');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].operation, 'COPY_DAY');
+  assert.deepEqual(writes[0].payload, {
+    date: '2026-10-06', sourceDate: '2026-10-08', userId: 'u2', targetRows: [],
+    rows: [{ id: 'r1', revision: 3, hours: 6.25 }, { id: 'r3', revision: 3, hours: 0.75 }],
+  });
+  assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+});
+
+test('copy day protects existing work, supports a custom source and cancellation with no write', async () => {
+  const { view, writes } = setupCopy({ target: [{ ...sourceEntry, id: 'existing', date: '2026-10-06', hours: 3 }] });
+  const dialog = await openCopy(view);
+  assert.ok((await dialog.findAllByRole('checkbox')).every(box => !box.checked));
+  fireEvent.change(dialog.getByLabelText('Hämta rader från'), { target: { value: 'custom' } });
+  fireEvent.change(dialog.getByLabelText('Annat datum'), { target: { value: '2026-10-06' } });
+  assert.match(dialog.getByRole('alert').textContent, /annan dag/);
+  fireEvent.change(dialog.getByLabelText('Annat datum'), { target: { value: '2026-08-03' } });
+  fireEvent.click(await dialog.findByRole('checkbox'));
+  fireEvent.click(dialog.getByRole('button', { name: 'Granska tisdag' }));
+  assert.ok(dialog.getByText('7,5 h'));
+  assert.ok(dialog.getByText(/Samma jobb och aktivitet/));
+  fireEvent.click(dialog.getByRole('button', { name: 'Stäng dialog' }));
+  assert.equal(view.getByLabelText('Datum').value, '2026-10-06');
+  assert.equal(writes.length, 0);
+});
+
+test('a locked target week has no copy or review action', async () => {
+  const { view, writes } = setupCopy({ status: 'APPROVED' });
+  const dialog = await openCopy(view);
+  await dialog.findByText(/Veckan är godkänd/);
+  assert.equal(dialog.queryAllByRole('checkbox').length, 0);
+  assert.equal(dialog.queryAllByRole('button', { name: /Spara|Granska/ }).length, 0);
+  assert.equal(writes.length, 0);
+});
+
+test('a persisted copy requires a complete, distinct receipt and reuses the same key on every retry', async () => {
+  auth.useAuthStore.setState({ token: 'synthetic', user });
+  offline.useOfflineStore.setState({ isOnline: false, pendingEntries: [] });
+  const operation = { operation: 'COPY_DAY', payload: { date: '2026-10-06', sourceDate: '2026-10-05', userId: 'u1', targetRows: [],
+    rows: [{ id: 'r1', revision: 1, hours: 1.25 }, { id: 'r2', revision: 1, hours: 2.75 }] } };
+  await writes.saveTimeWrite(operation);
+  const [stored] = JSON.parse(localStorage.getItem('tidapp-offline')).state.pendingEntries;
+  assert.equal(stored.hours, 4);
+  assert.deepEqual(stored.write, operation);
+  offline.useOfflineStore.setState({ isOnline: true, pendingEntries: [stored] });
+  const requests = [];
+  let resultIds;
+  globalThis.fetch = async (_, options) => {
+    requests.push(JSON.parse(options.body));
+    if (!resultIds) throw new Error('Tappat svar');
+    return Response.json({ operation: 'COPY_DAY', requestKey: stored.localId, outcome: 'REPLAYED', resultIds });
+  };
+  for (resultIds of [null, ['a'], ['a', 'a'], ['a', '']]) {
+    await assert.rejects(writes.dispatchTimeWrite(offline.useOfflineStore.getState().pendingEntries[0]));
+    assert.equal(offline.useOfflineStore.getState().pendingEntries[0].mayHaveCommitted, true);
+  }
+  resultIds = ['a', 'b'];
+  await writes.dispatchTimeWrite(offline.useOfflineStore.getState().pendingEntries[0]);
+  assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+  assert.equal(requests.length, 5);
+  for (const attempt of requests) assert.deepEqual(attempt, { ...operation, requestKey: stored.localId });
+});
+
+test('a lost copy can be closed after a definitive rejection but keeps its original key while uncertain', async () => {
+  const { PendingTimeWrites } = await vite.ssrLoadModule('/src/components/PendingTimeWrites.tsx');
+  const operation = { operation: 'COPY_DAY', payload: { date: '2026-10-06', sourceDate: '2026-10-05', userId: 'u1',
+    targetRows: [], rows: [{ id: 'r1', revision: 1, hours: 2 }] } };
+  for (const code of ['COPY_SOURCE_CHANGED', 'COPY_TARGET_CHANGED', 'WEEK_APPROVED']) {
+    auth.useAuthStore.setState({ token: 'synthetic', user });
+    offline.useOfflineStore.setState({ isOnline: true, pendingEntries: [] });
+    const sent = [];
+    globalThis.fetch = async (_, options) => { sent.push(JSON.parse(options.body)); throw new Error('Tappat svar'); };
+    await assert.rejects(writes.saveTimeWrite(operation));
+    const row = offline.useOfflineStore.getState().pendingEntries[0];
+    assert.equal(row.mayHaveCommitted, true);
+    globalThis.fetch = async (_, options) => {
+      sent.push(JSON.parse(options.body));
+      return Response.json({ code: 'FORBIDDEN', error: 'Åtkomst nekad' }, { status: 403 });
+    };
+    await assert.rejects(writes.dispatchTimeWrite(row));
+    let respond;
+    const reply = new Promise(resolve => { respond = resolve; });
+    const { view } = setup(PendingTimeWrites, { handler: async (_, options) => {
+      sent.push(JSON.parse(options.body));
+      await reply;
+      return Response.json({ code, error: 'Försöket avvisades' }, { status: 409 });
+    } });
+    assert.equal(view.queryAllByRole('button', { name: 'Avsluta avvisat försök' }).length, 0);
+    fireEvent.click(view.getByRole('button', { name: 'Försök igen med samma kopiering' }));
+    assert.equal((await view.findByRole('button', { name: 'Kontrollerar kopieringen…' })).disabled, true);
+    respond();
+    const dismiss = await view.findByRole('button', { name: 'Avsluta avvisat försök' });
+    assert.deepEqual(sent, [sent[0], sent[0], sent[0]]);
+    assert.equal(offline.useOfflineStore.getState().pendingEntries[0].mayHaveCommitted, false);
+    fireEvent.click(dismiss);
+    assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+    cleanup();
+  }
+});
+
+test('requested date and active project prefill the existing time form without auto-saving', async () => {
   const { view } = setup(TimeEntry, { path: '/time-entry?date=2026-10-05&projectId=p1', handler: url => {
     if (url.pathname === '/api/projects/options') return [project];
     if (url.pathname === '/api/activities') return [activity];

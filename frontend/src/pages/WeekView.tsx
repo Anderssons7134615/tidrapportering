@@ -2,6 +2,7 @@ import { ownsOperation, saveTimeWrite } from '../services/timeWriteQueue';
 import { useAuthStore } from '../stores/authStore';
 import { useOfflineStore } from '../stores/offlineStore';
 import { refreshTimeQueries } from '../utils/timeQueries';
+import { missingReportingDays, reportDayUrl, todayInStockholm, validDateKey } from '../utils/timeLinks';
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -96,7 +97,7 @@ function SwipeableEntry({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <span className="font-medium text-slate-900">{entry.hours}h</span>
+            <span className="font-medium tabular-nums text-slate-900">{formatHours(entry.hours)}</span>
             {canModify && (
               <>
                 <Link
@@ -154,9 +155,9 @@ export default function WeekView() {
   const [vacationHours, setVacationHours] = useState('8');
 
   const dateParam = searchParams.get('date');
-  const userIdParam = searchParams.get('userId');
-  const parsedDate = dateParam ? parseDateOnlyLocal(dateParam) : new Date(NaN);
-  const selectedDate = dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam) && Number.isFinite(parsedDate.getTime()) && format(parsedDate, 'yyyy-MM-dd') === dateParam ? parsedDate : new Date();
+  const userIdParam = user?.role === 'ADMIN' || user?.role === 'SUPERVISOR' ? searchParams.get('userId') : null;
+  const today = todayInStockholm();
+  const selectedDate = parseDateOnlyLocal(dateParam && validDateKey(dateParam) ? dateParam : today);
 
   const weekStart = startOfWeek(selectedDate, { weekStartsOn: 1 });
   const weekStartStr = format(weekStart, 'yyyy-MM-dd');
@@ -226,6 +227,8 @@ export default function WeekView() {
   const weekDays = Array.from({ length: 7 }, (_, index) => addDays(weekStart, index));
   const isLocked = data?.weekLock?.status === 'APPROVED';
   const isRejected = data?.weekLock?.status === 'REJECTED';
+  const reportedDays = new Set(data?.entries.filter(entry => entry.hours > 0).map(entry => toDateInputValue(entry.date)));
+  const missingDays = missingReportingDays(weekStartStr, reportedDays);
   const weekdayKeys = new Set(weekDays.slice(0, 5).map((day) => format(day, 'yyyy-MM-dd')));
   const hasWeekdayEntries = Boolean(data?.entries.some((entry) => weekdayKeys.has(toDateInputValue(entry.date))));
   const vacationDateKeys = new Set(
@@ -243,17 +246,7 @@ export default function WeekView() {
         ? 'Veckan har redan rapporterad tid på en vardag.'
         : null;
 
-  const getDayReportUrl = (day: Date) => {
-    const dateStr = format(day, 'yyyy-MM-dd');
-    const returnParams = new URLSearchParams({ date: weekStartStr });
-    const params = new URLSearchParams({ date: dateStr, return: `/week?${returnParams.toString()}` });
-    if (userIdParam) {
-      returnParams.set('userId', userIdParam);
-      params.set('return', `/week?${returnParams.toString()}`);
-      params.set('userId', userIdParam);
-    }
-    return `/time-entry?${params.toString()}`;
-  };
+  const getDayReportUrl = (day: Date) => reportDayUrl(toDateInputValue(day), weekStartStr, userIdParam);
 
   const getWeekReturnUrl = () => {
     const params = new URLSearchParams({ date: weekStartStr });
@@ -337,6 +330,15 @@ export default function WeekView() {
           </div>
         </div>
 
+        {!isLocked && missingDays.length > 0 && (
+          <div className="mt-3">
+            <p className="text-sm font-medium">{weekDays.slice(0, 5).filter(day => reportedDays.has(toDateInputValue(day))).length} av 5 vardagar har tid.</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {missingDays.map(day => <Link key={day.date} to={reportDayUrl(day.date, weekStartStr, userIdParam)} className="btn-secondary">Fyll i {day.label}</Link>)}
+            </div>
+          </div>
+        )}
+
         {isRejected && data?.weekLock?.comment && (
           <div className="mt-4 rounded-lg border border-red-200 bg-red-50 p-3">
             <p className="text-sm font-medium text-red-700">Kommentar:</p>
@@ -390,7 +392,7 @@ export default function WeekView() {
         {weekDays.map((day) => {
           const entries = getEntriesForDay(day);
           const dayTotal = entries.reduce((sum, entry) => sum + entry.hours, 0);
-          const isToday = format(new Date(), 'yyyy-MM-dd') === format(day, 'yyyy-MM-dd');
+          const isToday = today === toDateInputValue(day);
           const isWeekend = day.getDay() === 0 || day.getDay() === 6;
           const dayReportUrl = getDayReportUrl(day);
 
@@ -405,7 +407,7 @@ export default function WeekView() {
                   <span className="ml-2 text-slate-500">{format(day, 'd/M')}</span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <Link to={dayReportUrl} className="inline-flex min-h-11 items-center text-xs font-semibold text-primary-700 hover:text-primary-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400">Rapportera</Link>
+                  {!isLocked && <Link to={dayReportUrl} className="inline-flex min-h-11 items-center text-xs font-semibold text-primary-700 hover:text-primary-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400">Rapportera</Link>}
                   <span className="font-semibold tabular-nums">{formatHours(dayTotal)}</span>
                 </div>
               </div>

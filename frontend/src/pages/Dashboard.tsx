@@ -9,6 +9,7 @@ import { QueryError } from '../components/ui/QueryError';
 import type { DashboardActionItem } from '../types';
 import { formatHours, parseDateOnlyLocal, toDateInputValue } from '../utils/format';
 import { buildDashboardActionRows, getDashboardPrimaryAction } from '../utils/dashboardPresentation';
+import { missingReportingDays } from '../utils/timeLinks';
 
 export default function Dashboard() {
   const { user } = useAuthStore();
@@ -39,7 +40,9 @@ export default function Dashboard() {
   const approvalReminderCount = primaryAction.approvalReminderCount;
   const weekRows = buildWeekRows(data?.dailyHours, data?.period?.weekStart);
   const weekMaxHours = Math.max(8, ...weekRows.map((row) => row.hours));
-  const missingWeekdays = getMissingReportedWeekdays(data?.dailyHours, data?.period?.weekStart);
+  const missingWeekdays = !isManager && data?.dailyHours && weekRows.length
+    ? missingReportingDays(weekRows[0].date, new Set(weekRows.filter(day => day.hours > 0).map(day => day.date)), dashboardNow)
+    : [];
   const firstName = user?.name?.split(' ')[0];
   const actionRows = buildDashboardActionRows({
     isManager,
@@ -166,7 +169,7 @@ function PriorityList({ rows, isManager }: { rows: DashboardActionItem[]; isMana
       </div>
 
       <div className="divide-y divide-graphite-200">
-        {rows.slice(0, 3).map((item) => (
+        {rows.map((item) => (
           <Link
             key={item.id}
             to={item.to}
@@ -209,24 +212,6 @@ function buildWeekRows(dailyHours?: Record<string, number>, weekStart?: string) 
   });
 }
 
-function getMissingReportedWeekdays(dailyHours?: Record<string, number>, weekStart?: string): string[] {
-  if (!dailyHours || !weekStart) return [];
-  const labels = ['Mån', 'Tis', 'Ons', 'Tor', 'Fre'];
-  const missing: string[] = [];
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  for (let index = 0; index < 5; index += 1) {
-    const date = parseDateOnlyLocal(weekStart);
-    date.setDate(date.getDate() + index);
-    date.setHours(0, 0, 0, 0);
-    if (date > today) continue;
-    const key = toDateInputValue(date);
-    if ((dailyHours[key] || 0) <= 0) missing.push(labels[index]);
-  }
-  return missing;
-}
-
 function headlineText({
   isManager,
   approvalReminderCount,
@@ -250,5 +235,5 @@ function formatPeriod(start?: string, end?: string) {
 
 function formatShortDate(value?: string) {
   if (!value) return '-';
-  return parseDateOnlyLocal(value).toLocaleDateString('sv-SE', { day: 'numeric', month: 'short' });
+  return parseDateOnlyLocal(value).toLocaleDateString('sv-SE', { day: 'numeric', month: 'short' }).replace(/\.$/, '');
 }
