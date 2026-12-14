@@ -394,11 +394,7 @@
   }
 
   .mobile-nav-items {
-    @apply mx-auto grid max-w-lg grid-cols-5 gap-1 px-2 py-2;
-  }
-
-  .mobile-nav-three {
-    @apply max-w-sm grid-cols-3;
+    @apply mx-auto grid max-w-lg grid-flow-col auto-cols-fr gap-1 px-2 py-2;
   }
 
   .mobile-nav-link {

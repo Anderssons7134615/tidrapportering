@@ -1,6 +1,6 @@
 ---
 name: TidApp Studio
-description: En ljus och precis arbetsyta för projekt, planering och timmar.
+description: En ljus och precis arbetsyta för projekt och tidrapportering.
 colors:
   action: "#3159b8"
   action-hover: "#254690"

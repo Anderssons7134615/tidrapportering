@@ -33,7 +33,7 @@ test('retired project and integration material routes return 404 even for admins
   } finally { await app.close(); }
 });
 
-test('production server has no purchase, inventory or calculation routes', { timeout: 30_000 }, async () => {
+test('production server has no planning, purchase, inventory or calculation routes', { timeout: 30_000 }, async () => {
   // An unreachable local test database guarantees this server cannot touch real data.
   const uploadDir = await mkdtemp(join(tmpdir(), 'tidapp-retired-routes-'));
   const child = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
@@ -56,6 +56,11 @@ test('production server has no purchase, inventory or calculation routes', { tim
       child.stderr.resume();
     });
     assert.equal((await fetch(`${address}/api/health`)).status, 200);
+    for (const path of ['/api/planning', '/api/planning/', '/api/planning/comments?page=1']) {
+      for (const method of ['GET', 'HEAD', 'PUT', 'POST']) {
+        assert.equal((await fetch(address + path, { method })).status, 404, `${method} ${path}`);
+      }
+    }
     for (const prefix of ['/api/supplier-invoices', '/api/inventory', '/api/project-calculations']) {
       for (const suffix of ['', '/items', '/project-id/editor', '/invoice-id/confirm']) for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']) {
         assert.equal((await fetch(`${address}${prefix}${suffix}`, { method })).status, 404, `${method} ${prefix}${suffix}`);

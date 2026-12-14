@@ -18,7 +18,6 @@ const ProjectWorkspace = lazy(() => import('./pages/ProjectWorkspace'));
 const Activities = lazy(() => import('./pages/Activities'));
 const Users = lazy(() => import('./pages/Users'));
 const Reports = lazy(() => import('./pages/Reports'));
-const Planning = lazy(() => import('./pages/Planning'));
 const Settings = lazy(() => import('./pages/Settings'));
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
@@ -103,7 +102,6 @@ export default function App() {
         <Route path="time-overview" element={<WorkRoute><PageLoader><Dashboard /></PageLoader></WorkRoute>} />
         <Route path="overview/details/:metric" element={<WorkRoute><PageLoader><DashboardDetail /></PageLoader></WorkRoute>} />
         <Route path="time-entry" element={<WorkRoute><PageLoader><TimeEntry /></PageLoader></WorkRoute>} />
-        <Route path="planning" element={<WorkRoute><PageLoader><Planning /></PageLoader></WorkRoute>} />
         <Route path="week" element={<WorkRoute><PageLoader><WeekView /></PageLoader></WorkRoute>} />
         <Route
           path="team-week"

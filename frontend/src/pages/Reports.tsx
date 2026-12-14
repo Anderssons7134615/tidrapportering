@@ -299,8 +299,8 @@ export default function Reports() {
         description="Attesterat löne- och revisorsunderlag för vald period."
       />
 
-      <Toolbar className="grid grid-cols-1 lg:grid-cols-[minmax(260px,1fr)_170px_170px_220px]">
-        <div className="grid grid-cols-1 gap-3 lg:col-span-4 lg:grid-cols-[minmax(260px,1fr)_170px_170px_220px]">
+      <Toolbar className="grid grid-cols-1">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_154px_154px_minmax(0,1fr)] xl:grid-cols-[minmax(260px,1fr)_170px_170px_220px]">
           <label className="relative block">
             <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-graphite-400" />
             <input className="input pl-9" placeholder="Filtrera visning" aria-label="Filtrera visning på person, arbetsmoment eller kod" value={search} onChange={(event) => setSearch(event.target.value)} />
@@ -313,7 +313,7 @@ export default function Reports() {
           </select>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm lg:col-span-4">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
           <span className="inline-flex items-center gap-2 font-semibold text-graphite-700">
             <CalendarDays className="h-4 w-4 text-primary-600" />
             Brytdag 20:e

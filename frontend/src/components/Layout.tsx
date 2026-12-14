@@ -224,7 +224,7 @@ export default function Layout() {
 
       {filteredBottomTabs.length > 0 && (
         <nav aria-label="Snabbnavigation" ref={mobileBottomNavRef} className="mobile-bottom-nav safe-bottom fixed bottom-0 left-0 right-0 z-40 border-t border-graphite-200 text-graphite-600 lg:hidden">
-          <div className={`mobile-nav-items ${filteredBottomTabs.length === 3 ? 'mobile-nav-three' : ''}`}>
+          <div className="mobile-nav-items">
             {filteredBottomTabs.map((item) => <MobileNavLink key={item.to} item={item} active={item.to === activePath} />)}
           </div>
         </nav>

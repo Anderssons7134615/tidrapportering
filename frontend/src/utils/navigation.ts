@@ -5,7 +5,6 @@ export type NavigationGroup = 'projects' | 'time' | 'management' | 'register' | 
 export type NavigationItem = { to: string; icon: LucideIcon; label: string; roles: NavigationRole[]; group: NavigationGroup };
 
 const items: NavigationItem[] = [
-  { to: '/planning', icon: Calendar, label: 'Planering', roles: ['ADMIN', 'SUPERVISOR', 'EMPLOYEE'], group: 'projects' },
   { to: '/projects', icon: FolderKanban, label: 'Projekt', roles: ['ADMIN', 'SUPERVISOR', 'EMPLOYEE'], group: 'projects' },
 
   { to: '/', icon: Home, label: 'Översikt', roles: ['EMPLOYEE'], group: 'time' },
@@ -21,11 +20,11 @@ const items: NavigationItem[] = [
   { to: '/settings', icon: Settings, label: 'Inställningar', roles: ['ADMIN', 'SUPERVISOR', 'EMPLOYEE', 'ACCOUNTANT'], group: 'system' },
 ];
 
-export const groupLabels: Record<NavigationGroup, string> = { projects: 'Projekt och planering', time: 'Min tid', management: 'Tid och personal', register: 'Register', system: 'Inställningar' };
+export const groupLabels: Record<NavigationGroup, string> = { projects: 'Arbetsyta', time: 'Min tid', management: 'Tid och personal', register: 'Register', system: 'Inställningar' };
 const mobilePaths: Record<NavigationRole, string[]> = {
-  EMPLOYEE: ['/', '/planning', '/time-entry', '/week', '/projects'],
-  SUPERVISOR: ['/projects', '/planning', '/time-entry', '/approval', '/week'],
-  ADMIN: ['/projects', '/planning', '/time-entry', '/approval', '/week'],
+  EMPLOYEE: ['/', '/time-entry', '/week', '/projects'],
+  SUPERVISOR: ['/projects', '/time-entry', '/approval', '/week'],
+  ADMIN: ['/projects', '/time-entry', '/approval', '/week'],
   ACCOUNTANT: ['/reports', '/settings'],
 };
 export const roleLabel: Record<NavigationRole, string> = { ADMIN: 'Administratör', SUPERVISOR: 'Arbetsledare', ACCOUNTANT: 'Lön och ekonomi', EMPLOYEE: 'Medarbetare' };

@@ -5,7 +5,7 @@ import { JSDOM } from 'jsdom';
 import React from 'react';
 import { createServer } from 'vite';
 
-let dom, vite, Layout, nav, auth, offline, render, cleanup, fireEvent, waitFor, within, act;
+let dom, vite, App, Layout, nav, auth, offline, render, cleanup, fireEvent, waitFor, within, act;
 let QueryClient, QueryClientProvider, createMemoryRouter, RouterProvider;
 const clients = [], mediaListeners = new Set();
 let desktopMatches = false;
@@ -20,6 +20,7 @@ before(async () => {
   ({ createMemoryRouter, RouterProvider } = await import('react-router-dom'));
   vite = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
   ({ default: Layout } = await vite.ssrLoadModule('/src/components/Layout.tsx'));
+  ({ default: App } = await vite.ssrLoadModule('/src/App.tsx'));
   nav = await vite.ssrLoadModule('/src/utils/navigation.ts');
   auth = await vite.ssrLoadModule('/src/stores/authStore.ts');
   offline = await vite.ssrLoadModule('/src/stores/offlineStore.ts');
@@ -27,23 +28,34 @@ before(async () => {
 afterEach(() => { cleanup(); clients.splice(0).forEach((client) => client.clear()); globalThis.fetch = originalFetch; document.body.style.overflow = ''; desktopMatches = false; });
 after(async () => { await vite.close(); dom.window.close(); });
 
-function setup({ role = 'ADMIN', path = '/projects', pending = [] } = {}) {
+function setup({ role = 'ADMIN', path = '/projects', pending = [], app = false } = {}) {
   const user = { id: 'u1', name: 'Testperson', companyName: 'Anderssons Isolering', role };
   auth.useAuthStore.setState({ token: 'synthetic-test', user });
   offline.useOfflineStore.setState({ pendingEntries: pending, isOnline: false });
-  globalThis.fetch = async () => { throw new Error('Unexpected network request in navigation test'); };
+  const requests = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const endpoint = new URL(url, 'http://localhost').pathname;
+    requests.push({ endpoint, method: options.method || 'GET' });
+    if (app && endpoint === '/api/project-workspace') return Response.json({ items: [] });
+    if (app && endpoint === '/api/dashboard') return Response.json({ summary: {} });
+    if (app && endpoint === '/api/users') return Response.json([]);
+    if (app && endpoint === '/api/reports/salary') return Response.json({ entries: [] });
+    throw new Error('Unexpected network request in navigation test: ' + endpoint);
+  };
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } });
   client.setQueryData(['auth', 'me'], user); clients.push(client);
-  const router = createMemoryRouter([{ element: React.createElement(Layout), children: [{ path: '*', element: React.createElement('h1', null, 'Testvy') }] }], { initialEntries: [path] });
+  const routes = app ? [{ path: '*', element: React.createElement(App) }]
+    : [{ element: React.createElement(Layout), children: [{ path: '*', element: React.createElement('h1', null, 'Testvy') }] }];
+  const router = createMemoryRouter(routes, { initialEntries: [path] });
   const view = render(React.createElement(QueryClientProvider, { client }, React.createElement(RouterProvider, { router })));
-  return { view, router, sidebar: view.container.querySelector('aside:not([role])'), drawer: view.container.querySelector('#mobile-navigation') };
+  return { view, router, requests, sidebar: view.container.querySelector('aside:not([role])'), drawer: view.container.querySelector('#mobile-navigation') };
 }
 
-test('navigation keeps the exact role boundaries and planning on mobile', () => {
+test('all navigation surfaces keep the role boundaries and omit retired planning', () => {
   const expectations = {
-    ADMIN: ['/planning', '/projects', '/time-overview', '/time-entry', '/week', '/team-week', '/approval', '/reports', '/customers', '/activities', '/users', '/settings'],
-    SUPERVISOR: ['/planning', '/projects', '/time-overview', '/time-entry', '/week', '/team-week', '/approval', '/reports', '/customers', '/settings'],
-    EMPLOYEE: ['/planning', '/projects', '/', '/time-entry', '/week', '/settings'],
+    ADMIN: ['/projects', '/time-overview', '/time-entry', '/week', '/team-week', '/approval', '/reports', '/customers', '/activities', '/users', '/settings'],
+    SUPERVISOR: ['/projects', '/time-overview', '/time-entry', '/week', '/team-week', '/approval', '/reports', '/customers', '/settings'],
+    EMPLOYEE: ['/projects', '/', '/time-entry', '/week', '/settings'],
     ACCOUNTANT: ['/reports', '/settings'],
   };
   for (const [role, expected] of Object.entries(expectations)) {
@@ -51,19 +63,36 @@ test('navigation keeps the exact role boundaries and planning on mobile', () => 
     assert.deepEqual([...sidebar.querySelectorAll('nav a')].map((link) => link.getAttribute('href')), expected);
     assert.deepEqual([...drawer.querySelectorAll('nav a')].map((link) => link.getAttribute('href')), expected);
     const mobile = within(view.getByRole('navigation', { name: 'Snabbnavigation' })).getAllByRole('link').map((link) => link.getAttribute('href'));
-    assert.deepEqual(mobile, role === 'EMPLOYEE' ? ['/', '/planning', '/time-entry', '/week', '/projects'] : role === 'ACCOUNTANT' ? ['/reports', '/settings'] : ['/projects', '/planning', '/time-entry', '/approval', '/week']);
+    assert.deepEqual(mobile, role === 'EMPLOYEE' ? ['/', '/time-entry', '/week', '/projects'] : role === 'ACCOUNTANT' ? ['/reports', '/settings'] : ['/projects', '/time-entry', '/approval', '/week']);
+    assert.doesNotMatch(view.container.textContent, /planering/i);
     cleanup();
   }
 });
 
+for (const [role, destination, title] of [
+  ['ADMIN', '/projects', 'Projektarbetsyta'],
+  ['SUPERVISOR', '/projects', 'Projektarbetsyta'],
+  ['EMPLOYEE', '/', 'God arbetsdag, Testperson'],
+  ['ACCOUNTANT', '/reports', 'Rapport för timmar'],
+]) {
+  test(role + ' opens old planning links at the role home without fetching planning or writing data', async () => {
+    const { router, view, requests } = setup({ role, path: '/planning?week=2026-10-05#planning-mine', app: true });
+    await waitFor(() => assert.equal(router.state.location.pathname, destination), { timeout: 5000 });
+    await view.findByRole('heading', { name: title }, { timeout: 10000 });
+    assert.equal(router.state.location.search + router.state.location.hash, '');
+    assert.equal(requests.some(r => r.endpoint.startsWith('/api/planning') || r.method !== 'GET'), false);
+  });
+}
+
 test('only the current destination is active, including detail routes and time overview aliases', () => {
-  for (const [role, path, expected] of [['ADMIN', '/planning', '/planning'], ['ADMIN', '/projects/p1?tab=purchases', '/projects'], ['EMPLOYEE', '/overview/details/hours', '/'], ['ADMIN', '/overview/details/hours', '/time-overview']]) {
+  for (const [role, path, expected] of [['ADMIN', '/week', '/week'], ['ADMIN', '/projects/p1?tab=purchases', '/projects'], ['EMPLOYEE', '/overview/details/hours', '/'], ['ADMIN', '/overview/details/hours', '/time-overview']]) {
     const { sidebar } = setup({ role, path });
     assert.deepEqual([...sidebar.querySelectorAll('[aria-current="page"]')].map((link) => link.getAttribute('href')), [expected]);
     assert.equal(sidebar.querySelector('a[href="/time-entry"]').classList.contains('side-nav-active'), false);
     cleanup();
   }
   assert.equal(nav.activeNavigationPath('/projects-unrelated', 'ADMIN'), undefined);
+  assert.equal(nav.activeNavigationPath('/planning', 'ADMIN'), undefined);
   assert.equal(nav.activeNavigationPath('/purchases/i1', 'EMPLOYEE'), undefined);
   assert.deepEqual(nav.navigationFor(undefined), { navigation: [], mobile: [] });
   assert.deepEqual(nav.navigationFor('UNKNOWN'), { navigation: [], mobile: [] });
@@ -89,8 +118,8 @@ test('mobile drawer isolates background, traps focus, restores scroll and closes
   assert.equal(document.body.style.overflow, 'auto');
   assert.equal(document.activeElement === menu, true);
   fireEvent.click(menu);
-  fireEvent.click(within(drawer).getByRole('link', { name: 'Planering' }));
-  await waitFor(() => assert.equal(router.state.location.pathname, '/planning'));
+  fireEvent.click(within(drawer).getByRole('link', { name: 'Rapportera' }));
+  await waitFor(() => assert.equal(router.state.location.pathname, '/time-entry'));
   assert.equal(drawer.hasAttribute('inert'), true);
   fireEvent.click(menu);
   await act(async () => { await router.navigate('/projects/p1'); });
