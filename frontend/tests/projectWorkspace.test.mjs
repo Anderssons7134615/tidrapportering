@@ -335,7 +335,7 @@ test('user editor hides internal costs and omits them when saving unrelated user
   } });
   await view.findByRole('heading', { name: 'Användare' });
   assert.equal(view.queryAllByText(/Intern timkostnad|456,75/).length, 0);
-  fireEvent.click(view.getByRole('button', { name: 'Redigera användare' }));
+  fireEvent.click(view.getByRole('button', { name: 'Redigera användare Provperson' }));
   const form = within(view.getByRole('dialog'));
   assert.equal(form.queryAllByLabelText(/Intern timkostnad/).length, 0);
   fireEvent.change(form.getByLabelText('Namn *'), { target: { value: 'Nytt provnamn' } });

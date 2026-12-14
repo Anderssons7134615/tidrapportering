@@ -14,11 +14,11 @@ export interface User {
 export interface Customer {
   id: string;
   name: string;
-  orgNumber?: string;
-  address?: string;
-  contactPerson?: string;
-  email?: string;
-  phone?: string;
+  orgNumber?: string | null;
+  address?: string | null;
+  contactPerson?: string | null;
+  email?: string | null;
+  phone?: string | null;
   defaultRate?: number | null;
   active: boolean;
   projects?: Project[];

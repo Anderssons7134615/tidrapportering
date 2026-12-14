@@ -394,6 +394,7 @@ export function ConfirmDialog({
   confirmLabel = 'Bekräfta',
   confirmVariant = 'danger',
   consequence = 'Den här åtgärden går inte att ångra.',
+  error,
   isLoading,
 }: {
   open: boolean;
@@ -404,6 +405,7 @@ export function ConfirmDialog({
   confirmLabel?: string;
   confirmVariant?: 'danger' | 'success' | 'primary';
   consequence?: string;
+  error?: string;
   isLoading?: boolean;
 }) {
   return (
@@ -423,6 +425,7 @@ export function ConfirmDialog({
       }
     >
       <p className="text-sm leading-6 text-graphite-700">{consequence}</p>
+      {error && <p role="alert" className="mt-2 text-sm text-rose-700">{error}</p>}
     </Dialog>
   );
 }

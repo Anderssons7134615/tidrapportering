@@ -511,7 +511,7 @@ test('admin can toggle the per-person incomplete-week setting and refreshes appr
   } });
   cache.setQueryData(['weekLocks'], []); cache.setQueryData(['team-week-summary','2026-10-05'], {});
   for (const expected of [true, false]) {
-    fireEvent.click(await view.findByRole('button', { name: 'Redigera användare' }));
+    fireEvent.click(await view.findByRole('button', { name: 'Redigera användare Testperson' }));
     const checkbox = view.getByRole('checkbox', { name: /Tillåt attest av ofullständiga veckor/ });
     assert.equal(checkbox.checked, !expected);
     fireEvent.click(checkbox); fireEvent.submit(checkbox.closest('form'));
@@ -555,7 +555,7 @@ test('an unchanged checkbox in an older user dialog does not overwrite a newer p
       return { ...user, ...update, allowIncompleteWeekApproval: allowed };
     }
   } });
-  fireEvent.click(await view.findByRole('button', { name: 'Redigera användare' }));
+  fireEvent.click(await view.findByRole('button', { name: 'Redigera användare Testperson' }));
   const checkbox = view.getByRole('checkbox', { name: /Tillåt attest av ofullständiga veckor/ });
   assert.equal(checkbox.checked, true);
   allowed = false; // Another admin revoked the exception after this dialog opened.
