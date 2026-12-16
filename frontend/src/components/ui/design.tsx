@@ -371,11 +371,11 @@ export function Dialog({
       className="dialog-surface"
     >
       <div className="dialog-header">
-        <div>
+        <div className="min-w-0 [overflow-wrap:anywhere]">
           <h2 id={titleId} className="text-lg font-semibold text-graphite-950">{title}</h2>
           {description && <p id={descriptionId} className="mt-1 text-sm leading-6 text-graphite-600">{description}</p>}
         </div>
-        <button type="button" onClick={onClose} className="icon-button" aria-label="Stäng dialog">
+        <button type="button" onClick={onClose} className="icon-button shrink-0" aria-label="Stäng dialog">
           <X aria-hidden="true" size={18} />
         </button>
       </div>

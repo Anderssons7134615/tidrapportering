@@ -2,7 +2,7 @@ import { ownsOperation, saveTimeWrite } from '../services/timeWriteQueue';
 import { useAuthStore } from '../stores/authStore';
 import { useOfflineStore } from '../stores/offlineStore';
 import { refreshTimeQueries } from '../utils/timeQueries';
-import { missingReportingDays, reportDayUrl, todayInStockholm, validDateKey } from '../utils/timeLinks';
+import { missingReportingDays, otherWeekUserId, reportDayUrl, todayInStockholm, validDateKey } from '../utils/timeLinks';
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -144,6 +144,13 @@ function SwipeableEntry({
 }
 
 export default function WeekView() {
+  const [params] = useSearchParams();
+  const user = useAuthStore(state => state.user);
+  // An open confirmation must never carry over to another person or week.
+  return <WeekContent key={`${user?.id}:${user?.role}:${params}`} />;
+}
+
+function WeekContent() {
   const user = useAuthStore(state => state.user);
   const { isOnline, pendingEntries } = useOfflineStore();
   const hasPendingWrites = pendingEntries.some(row => ownsOperation(row));
@@ -155,7 +162,7 @@ export default function WeekView() {
   const [vacationHours, setVacationHours] = useState('8');
 
   const dateParam = searchParams.get('date');
-  const userIdParam = user?.role === 'ADMIN' || user?.role === 'SUPERVISOR' ? searchParams.get('userId') : null;
+  const userIdParam = otherWeekUserId(user, searchParams);
   const today = todayInStockholm();
   const selectedDate = parseDateOnlyLocal(dateParam && validDateKey(dateParam) ? dateParam : today);
 
@@ -166,6 +173,8 @@ export default function WeekView() {
     queryKey: ['week', weekStartStr, userIdParam],
     queryFn: () => timeEntriesApi.getWeek(weekStartStr, userIdParam || undefined),
   });
+  const weekUser = userIdParam ? data?.weekUser : user;
+  const myWeekLink = userIdParam && <Link to={`/week?date=${weekStartStr}`} className="text-link inline-flex min-h-11 items-center">Visa min vecka</Link>;
 
   const submitMutation = useMutation({
     mutationFn: () => {
@@ -199,10 +208,10 @@ export default function WeekView() {
   });
 
   const vacationMutation = useMutation({
-    mutationFn: (hoursPerDay: number) => saveTimeWrite({ operation: 'WEEK_VACATION', payload: {
+    mutationFn: ({ hoursPerDay, userId }: { hoursPerDay: number; userId: string }) => saveTimeWrite({ operation: 'WEEK_VACATION', payload: {
       weekStart: weekStartStr,
       hoursPerDay,
-      userId: userIdParam || user!.id,
+      userId,
     } }),
     onSuccess: (result) => {
       setVacationDialogOpen(false);
@@ -289,29 +298,49 @@ export default function WeekView() {
     return (
       <AppShell>
         <QueryError title="Kunde inte hämta veckan" onRetry={() => void refetch()} />
+        {myWeekLink}
       </AppShell>
     );
   }
 
+  if (!weekUser?.name?.trim() || weekUser.id !== (userIdParam || user?.id) ||
+      (data?.weekLock?.userId && data.weekLock.userId !== weekUser.id) ||
+      data?.entries.some(entry => entry.userId !== weekUser.id)) {
+    return <AppShell>
+      <QueryError title="Kunde inte bekräfta vems vecka det är" description="Hämta veckan igen innan du ändrar någon tid." onRetry={() => void refetch()} />
+      {myWeekLink}
+    </AppShell>;
+  }
+
+  const weekNumber = format(weekStart, 'w', { locale: sv });
+  const deleteDescription = pendingDelete ? [
+    weekUser.name,
+    format(parseDateOnlyLocal(pendingDelete.date), 'EEEE d MMMM yyyy', { locale: sv }),
+    formatHours(pendingDelete.hours),
+    pendingDelete.project && `${pendingDelete.project.code} · ${pendingDelete.project.name}`,
+    pendingDelete.activity?.name,
+  ].filter(Boolean).join(' · ') : undefined;
+
   return (
     <AppShell>
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <button
           onClick={() => navigateWeek('prev')}
-          className="icon-button"
+          className="icon-button shrink-0"
           aria-label="Föregående vecka"
         >
           <ChevronLeft className="h-5 w-5" />
         </button>
-        <div className="text-center">
-          <h1 className="page-title">Vecka {format(weekStart, 'w', { locale: sv })}</h1>
+        <div className="min-w-0 text-center">
+          <h1 className="page-title [overflow-wrap:anywhere]">{userIdParam ? `${weekUser.name} · vecka ${weekNumber}` : `Vecka ${weekNumber}`}</h1>
           <p className="text-sm text-slate-500">
             {format(weekStart, 'd MMM', { locale: sv })} - {format(addDays(weekStart, 6), 'd MMM yyyy', { locale: sv })}
           </p>
+          {myWeekLink}
         </div>
         <button
           onClick={() => navigateWeek('next')}
-          className="icon-button"
+          className="icon-button shrink-0"
           aria-label="Nästa vecka"
         >
           <ChevronRight className="h-5 w-5" />
@@ -346,7 +375,7 @@ export default function WeekView() {
           </div>
         )}
 
-        {(!userIdParam || userIdParam === user?.id) && ['DRAFT', 'REJECTED'].includes(data?.weekLock?.status || '') && (
+        {!userIdParam && ['DRAFT', 'REJECTED'].includes(data?.weekLock?.status || '') && (
           <div className="mt-4 space-y-2">
             <p className="text-sm text-graphite-600">Kontrollera veckans tid och skicka in den igen när den stämmer.</p>
             <Button type="button" variant="primary" isLoading={submitMutation.isPending}
@@ -428,7 +457,7 @@ export default function WeekView() {
                           onDelete={() => setPendingDelete(entry)}
                           isDeleting={deleteMutation.isPending}
                           editUrl={getEntryEditUrl(entry.id)}
-                          canDelete={true}
+                          canDelete={!isLocked}
                         />
                       </motion.div>
                     ))}
@@ -453,7 +482,7 @@ export default function WeekView() {
         onClose={() => setPendingDelete(null)}
         onConfirm={() => pendingDelete && deleteMutation.mutate(pendingDelete)}
         title="Ta bort tidrad?"
-        description="Kontrollera att du har valt rätt tidrad. Borttagningen går inte att ångra."
+        description={deleteDescription}
         confirmLabel="Ta bort"
         isLoading={deleteMutation.isPending}
       />
@@ -463,7 +492,7 @@ export default function WeekView() {
           if (!vacationMutation.isPending) setVacationDialogOpen(false);
         }}
         title="Rapportera semester hela veckan?"
-        description={`${format(weekStart, 'd MMMM', { locale: sv })} till ${format(addDays(weekStart, 4), 'd MMMM yyyy', { locale: sv })}. Helgen lämnas tom.`}
+        description={`${weekUser.name} · ${format(weekStart, 'd MMMM', { locale: sv })} till ${format(addDays(weekStart, 4), 'd MMMM yyyy', { locale: sv })}. Helgen lämnas tom.`}
         footer={
           <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             <button
@@ -476,8 +505,8 @@ export default function WeekView() {
             </button>
             <Button
               type="button"
-              onClick={() => vacationHoursValid && vacationMutation.mutate(parsedVacationHours)}
-              disabled={!vacationHoursValid}
+              onClick={() => vacationHoursValid && !vacationDisabledReason && vacationMutation.mutate({ hoursPerDay: parsedVacationHours, userId: weekUser.id })}
+              disabled={!vacationHoursValid || !!vacationDisabledReason}
               isLoading={vacationMutation.isPending}
               className="w-full sm:w-auto"
             >

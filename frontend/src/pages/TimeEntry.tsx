@@ -68,6 +68,11 @@ function TimeEntryForm() {
     : returnTo?.startsWith('/team-week') ? 'Tillbaka till teamveckan' : 'Tillbaka till veckan';
   const isEditMode = Boolean(entryId);
 
+  useEffect(() => {
+    // Opening a day far down the team list should still reveal the person and date.
+    if (returnTo?.startsWith('/team-week')) document.getElementById('main-content')?.scrollIntoView({ block: 'start' });
+  }, [returnTo]);
+
   const requestedDate = searchParams.get('date') || todayInStockholm();
   const [date, setDate] = useState(validDateKey(requestedDate) ? requestedDate : '');
   const [copyOpen, setCopyOpen] = useState(false);
@@ -119,7 +124,6 @@ function TimeEntryForm() {
       return [];
     }
   });
-  const effectiveListUserId = canReportForOthers ? selectedUserId || user?.id : undefined;
   const weekReturnUrl = useMemo(() => {
     const params = new URLSearchParams({ date });
     if (selectedUserId) params.set('userId', selectedUserId);
@@ -156,12 +160,18 @@ function TimeEntryForm() {
     queryFn: () => activitiesApi.list(true),
     ...referenceQueryCache(() => readReferenceCache<Activity[]>(activitiesCacheKey)),
   });
-  const { data: users } = useQuery<User[]>({
+  const { data: users, isFetching: usersFetching, isError: usersFailed, refetch: refetchUsers } = useQuery<User[]>({
     queryKey: ['users', user?.id],
     queryFn: usersApi.list,
     enabled: canReportForOthers,
     ...referenceQueryCache(() => readReferenceCache<User[]>(usersCacheKey)),
   });
+  const otherPeople = users?.filter(person => person.id !== user?.id && person.role !== 'ACCOUNTANT' && person.name?.trim());
+  const reportingForOther = canReportForOthers && !!selectedUserId && selectedUserId !== user?.id;
+  // Never let a missing <option> make the browser display "Jag själv" for someone else's ID.
+  const recipient = reportingForOther ? otherPeople?.find(person => person.id === selectedUserId) : user;
+  const effectiveListUserId = canReportForOthers ? recipient?.id : undefined;
+  const missingRecipient = reportingForOther && !recipient;
   const yesterdayDate = parseDateOnlyLocal(todayInStockholm());
   yesterdayDate.setDate(yesterdayDate.getDate() - 1);
   const yesterday = toDateInputValue(yesterdayDate);
@@ -283,6 +293,7 @@ function TimeEntryForm() {
   const selectedActivity = activities?.find((item) => item.id === activityId);
   const projectRequired = !selectedActivity || !['ABSENCE', 'INTERNAL'].includes(selectedActivity.category);
   const disabledReason = getDisabledReason([
+    [!recipient, 'Kontrollera vem tiden gäller innan du sparar.'],
     [!validDateKey(date), 'Ange ett giltigt datum'],
     [!activityId, 'Välj aktivitet'],
     [projectRequired && !projectId, 'Välj projekt'],
@@ -303,23 +314,22 @@ function TimeEntryForm() {
     setHours(String(Math.max(current + delta, 0)).replace('.', ','));
   };
 
-  const copyUserId = effectiveListUserId || user?.id;
-  const copyUser = copyUserId === user?.id ? user : users?.find(person => person.id === copyUserId && person.active && person.role !== 'ACCOUNTANT');
+  const copyUser = reportingForOther && !recipient?.active ? null : recipient;
   const pendingCopy = pendingEntries.some(row => ownsOperation(row) && row.write?.operation === 'COPY_DAY'
-    && row.write.payload.date === date && row.write.payload.userId === copyUserId);
+    && row.write.payload.date === date && row.write.payload.userId === copyUser?.id);
   const copyBlocked = !validDateKey(date) ? 'Välj datum för att kopiera.' : pendingCopy ? 'En kopiering till den här dagen väntar på besked.'
     : !isOnline ? 'Anslut till nätet för att hämta rader att kopiera.'
     : !projects || !activities || !copyUser ? 'Kopiering kräver tillgängliga projekt, aktiviteter och en vald person.' : null;
 
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
-    if (disabledReason) return;
+    if (disabledReason || !recipient) return;
 
     const entryData = {
       date,
       projectId: projectId || null,
       activityId,
-      userId: canReportForOthers ? selectedUserId || user!.id : user!.id,
+      userId: recipient.id,
       hours: hoursNumber,
       billable,
       startTime: startTime || null,
@@ -397,10 +407,23 @@ function TimeEntryForm() {
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               {canReportForOthers && (
                 <FormField label="Anställd" controlId="time-entry-user">
-                  <select id="time-entry-user" value={selectedUserId} onChange={(event) => setSelectedUserId(event.target.value)} className="input">
+                  <select id="time-entry-user" value={reportingForOther ? selectedUserId : ''} onChange={(event) => setSelectedUserId(event.target.value)}
+                    aria-invalid={missingRecipient && !usersFetching} aria-describedby={missingRecipient ? 'recipient-status' : undefined} className="input">
+                    {missingRecipient && <option value={selectedUserId} disabled>{usersFetching ? 'Hämtar anställd…' : 'Namnet kan inte visas'}</option>}
                     <option value="">Jag själv</option>
-                    {users?.filter((entryUser) => entryUser.role !== 'ACCOUNTANT').map((entryUser) => <option key={entryUser.id} value={entryUser.id}>{entryUser.name}</option>)}
+                    {otherPeople?.map(person => <option key={person.id} value={person.id}>{person.name}</option>)}
                   </select>
+                  {missingRecipient && <div id="recipient-status" role="status" className="mt-1 text-sm text-amber-800">
+                    {usersFetching ? 'Kontrollerar vem tiden gäller…'
+                      : !isOnline ? 'Anslut för att hämta den valda personen.'
+                      : usersFailed ? 'Personallistan kunde inte hämtas. Dina uppgifter finns kvar.'
+                      : 'Den valda personen finns inte i listan. Kontrollera ditt val.'}
+                  </div>}
+                  {!missingRecipient && usersFailed && <p role="status" className="mt-1 text-sm text-amber-800">
+                    {users ? 'Visar senast hämtade personallista.' : 'Personallistan kunde inte hämtas. Du kan rapportera egen tid.'}
+                  </p>}
+                  {isOnline && !usersFetching && (missingRecipient || usersFailed) && <button type="button" className="text-link inline-flex min-h-11 items-center gap-1.5"
+                    onClick={() => void refetchUsers()}><RefreshCw size={16} aria-hidden="true" />Hämta personallistan igen</button>}
                 </FormField>
               )}
               <FormField label="Datum" controlId="time-entry-date">
@@ -416,7 +439,7 @@ function TimeEntryForm() {
                   <button type="button" ref={copyTrigger} onClick={() => setCopyOpen(true)} disabled={Boolean(copyBlocked)} aria-haspopup="dialog" className="text-link inline-flex min-h-11 min-w-11 items-center gap-1.5 disabled:text-graphite-500">
                     <Copy className="h-4 w-4" aria-hidden="true" /> Kopiera från dag
                   </button>
-                  {copyBlocked && <p className="w-full text-xs text-graphite-600">{copyBlocked}</p>}
+                  {copyBlocked && !missingRecipient && <p className="w-full text-xs text-graphite-600">{copyBlocked}</p>}
                 </div>}
                 {isEditMode && <p className="mt-1 text-xs font-medium text-graphite-500">{selectedDateLabel}</p>}
               </FormField>
@@ -536,8 +559,9 @@ function TimeEntryForm() {
             </details>
 
             <div className="rounded-lg border border-graphite-200 bg-graphite-50 p-3 text-sm text-graphite-700">
-              <span className="font-semibold text-graphite-950">Nästa steg:</span>{' '}
-              {selectedProject ? `${selectedProject.code} · ${selectedProject.name}` : 'välj projekt'} · {hours || 'ange timmar'} h · {selectedActivity?.name || 'välj aktivitet'}
+              {reportingForOther ? <strong className="block text-graphite-950 [overflow-wrap:anywhere]">{recipient ? `Tid för ${recipient.name} · ${selectedDateLabel}` : 'Kontrollera vald anställd'}</strong>
+                : <span className="font-semibold text-graphite-950">Nästa steg: </span>}
+              {selectedProject ? `${selectedProject.code} · ${selectedProject.name}` : projectRequired || projectId ? 'välj projekt' : 'utan projekt'} · {hours ? `${hours} h` : 'ange timmar'} · {selectedActivity?.name || 'välj aktivitet'}
             </div>
 
             <Button type="submit" className={!pending && (!disabledReason || saved) ? "mobile-sticky-submit max-[359px]:!static [@media(max-height:779px)]:!static" : "w-full"} isLoading={isSaving} variant={saved ? 'success' : 'primary'} disabledReason={disabledReason}>

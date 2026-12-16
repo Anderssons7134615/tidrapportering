@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
 import { addDays, addWeeks, format, startOfWeek, subWeeks } from 'date-fns';
@@ -17,8 +17,8 @@ import {
 import { timeEntriesApi } from '../services/api';
 import type { TeamWeekAttentionStatus, TeamWeekSummaryDay, TeamWeekSummaryUser } from '../types';
 import { AppShell, EmptyState, PageHeader, ReviewSummary, StatusBadge, TaskSection } from '../components/ui/design';
-import { formatDate, formatHours } from '../utils/format';
-import { parseDateOnlyLocal } from '../utils/format';
+import { formatDate, formatHours, parseDateOnlyLocal } from '../utils/format';
+import { todayInStockholm, validDateKey } from '../utils/timeLinks';
 import { QueryError } from '../components/ui/QueryError';
 import { IdentityMark } from '../components/ui/IdentityMark';
 
@@ -58,15 +58,26 @@ const filterTabs = [
 
 type FilterId = typeof filterTabs[number]['id'];
 
+function teamWeekParams(weekStart: string, userId: string, day: string | null) {
+  const params = new URLSearchParams({ date: weekStart, userId });
+  if (day) params.set('day', day);
+  return params;
+}
+
+const isWeekend = (date: string) => [0, 6].includes(parseDateOnlyLocal(date).getDay());
+
 export default function TeamWeekOverview() {
   const [searchParams, setSearchParams] = useSearchParams();
   const dateParam = searchParams.get('date');
-  const requestedDate = dateParam ? parseDateOnlyLocal(dateParam) : new Date();
-  const selectedDate = Number.isNaN(requestedDate.getTime()) ? new Date() : requestedDate;
+  const selectedDate = parseDateOnlyLocal(dateParam && validDateKey(dateParam) ? dateParam : todayInStockholm());
+  const returnUser = searchParams.get('userId');
+  const returnDay = searchParams.get('day');
   const [search, setSearch] = useState('');
-  const [activeFilter, setActiveFilter] = useState<FilterId>('needs-action');
-  const [expandedUsers, setExpandedUsers] = useState<Record<string, boolean>>({});
-  const [showWeekend, setShowWeekend] = useState(false);
+  // A saved day can remove the person from "Behöver åtgärd".
+  const [activeFilter, setActiveFilter] = useState<FilterId>(returnUser ? 'all' : 'needs-action');
+  const [expandedUsers, setExpandedUsers] = useState<Record<string, boolean>>(() => returnUser ? { [returnUser]: true } : {});
+  const [showWeekend, setShowWeekend] = useState(() => !!returnDay && validDateKey(returnDay) && isWeekend(returnDay));
+  const scrollToUser = useRef(returnUser);
 
   const weekStart = startOfWeek(selectedDate, { weekStartsOn: 1 });
   const weekStartStr = format(weekStart, 'yyyy-MM-dd');
@@ -121,6 +132,14 @@ export default function TeamWeekOverview() {
     });
   }, [activeFilter, search, sortedUsers]);
 
+  useEffect(() => {
+    if (!scrollToUser.current || !filteredUsers.length) return;
+    const row = document.getElementById(`team-week-${scrollToUser.current}`)?.closest('article');
+    const day = row?.querySelector('.team-week-day[aria-pressed="true"]');
+    (day || row)?.scrollIntoView({ block: 'center', inline: 'nearest' });
+    scrollToUser.current = null;
+  }, [filteredUsers]);
+
   const totals = useMemo(() => {
     const users = data?.users || [];
     return {
@@ -139,8 +158,9 @@ export default function TeamWeekOverview() {
     setExpandedUsers({});
   };
 
-  const toggleUser = (userId: string) => {
-    setExpandedUsers((prev) => ({ ...prev, [userId]: !prev[userId] }));
+  const selectRow = (userId: string, expanded: boolean, day: string | null) => {
+    setExpandedUsers(prev => ({ ...prev, [userId]: expanded }));
+    setSearchParams(expanded ? teamWeekParams(weekStartStr, userId, day) : { date: weekStartStr }, { replace: true });
   };
 
   return (
@@ -201,7 +221,10 @@ export default function TeamWeekOverview() {
               {tab.label}
             </button>
           ))}
-          <button type="button" className="ml-auto min-h-11 px-2 text-xs font-medium text-graphite-600 hover:text-primary-800" aria-pressed={showWeekend} onClick={() => setShowWeekend((value) => !value)}>{showWeekend ? 'Dölj helg' : 'Visa helg'}</button>
+          <button type="button" className="ml-auto min-h-11 px-2 text-xs font-medium text-graphite-600 hover:text-primary-800" aria-pressed={showWeekend} onClick={() => {
+            if (showWeekend && returnUser && returnDay && isWeekend(returnDay)) selectRow(returnUser, true, null);
+            setShowWeekend(value => !value);
+          }}>{showWeekend ? 'Dölj helg' : 'Visa helg'}</button>
         </div>
 
         {isLoading ? (
@@ -223,8 +246,9 @@ export default function TeamWeekOverview() {
               <TeamWeekUserRow
                 key={`${weekStartStr}-${user.userId}`}
                 user={user}
-                expanded={!!expandedUsers[user.userId]}
-                onToggle={() => toggleUser(user.userId)}
+                expanded={expandedUsers[user.userId] ?? user.userId === returnUser}
+                initialDay={user.userId === returnUser ? returnDay : null}
+                onSelect={(expanded, day) => selectRow(user.userId, expanded, day)}
                 weekStart={weekStartStr}
                 showWeekend={showWeekend}
               />
@@ -239,19 +263,21 @@ export default function TeamWeekOverview() {
 function TeamWeekUserRow({
   user,
   expanded,
-  onToggle,
+  initialDay,
+  onSelect,
   weekStart,
   showWeekend,
 }: {
   user: TeamWeekSummaryUser;
   expanded: boolean;
-  onToggle: () => void;
+  initialDay: string | null;
+  onSelect: (expanded: boolean, day: string | null) => void;
   weekStart: string;
   showWeekend: boolean;
 }) {
-  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [selectedDay, setSelectedDay] = useState(() => user.days.some(day => day.date === initialDay) ? initialDay : null);
   useEffect(() => {
-    if (!showWeekend) setSelectedDay((day) => day && [0, 6].includes(parseDateOnlyLocal(day).getDay()) ? null : day);
+    if (!showWeekend) setSelectedDay(day => day && isWeekend(day) ? null : day);
   }, [showWeekend]);
   const { data: weekDetails, isLoading: detailsLoading, isError: detailsFailed, refetch: refetchDetails } = useQuery({
     queryKey: ['week', weekStart, user.userId],
@@ -267,9 +293,10 @@ function TeamWeekUserRow({
   // The summary contains only recent rows. Day details require the complete week.
   const weekEntries = weekDetails?.entries || [];
   const entries = selectedDay ? weekEntries.filter((entry) => formatDate(entry.date) === selectedDay) : weekEntries;
-  const weekendHours = user.days.filter((day) => [0, 6].includes(parseDateOnlyLocal(day.date).getDay())).reduce((sum, day) => sum + day.hours, 0);
-  const visibleDays = user.days.filter((day) => showWeekend || ![0, 6].includes(parseDateOnlyLocal(day.date).getDay()));
-  const toggleAll = () => { setSelectedDay(null); onToggle(); };
+  const weekendHours = user.days.filter(day => isWeekend(day.date)).reduce((sum, day) => sum + day.hours, 0);
+  const visibleDays = user.days.filter(day => showWeekend || !isWeekend(day.date));
+  const selectDay = (day: string | null, open = true) => { setSelectedDay(day); onSelect(open, day); };
+  const toggleAll = () => selectDay(null, !expanded);
 
   return (
     <article className={`team-week-person ${expanded ? 'team-week-person-open' : ''}`}>
@@ -279,7 +306,7 @@ function TeamWeekUserRow({
           <span className="min-w-0"><span className="block text-[13px] font-semibold text-graphite-950 [overflow-wrap:anywhere]">{user.userName}</span><span className="mt-1 block"><StatusBadge label={attention.label} tone={attention.tone} quiet={user.attentionStatus === 'OK' || user.attentionStatus === 'APPROVED'} /></span></span>
         </button>
         <div className="team-week-days">
-          {visibleDays.map((day) => <DayCell key={day.date} day={day} userName={user.userName} selected={expanded && selectedDay === day.date} onSelect={() => { setSelectedDay(day.date); if (!expanded) onToggle(); }} />)}
+          {visibleDays.map((day) => <DayCell key={day.date} day={day} userName={user.userName} selected={expanded && selectedDay === day.date} onSelect={() => selectDay(day.date)} />)}
         </div>
         <div className="team-week-total"><span className="text-sm font-semibold tabular-nums text-graphite-950">{formatHours(user.totalHours)}</span>{!showWeekend && weekendHours > 0 && <span className="mt-1 block text-[11px] text-graphite-500">varav {formatHours(weekendHours)} helg</span>}</div>
         <button type="button" onClick={toggleAll} aria-expanded={expanded} aria-controls={`team-week-${user.userId}`} className="team-week-expand icon-button border-0 bg-transparent" aria-label={`${expanded ? 'Dölj' : 'Visa'} detaljer för ${user.userName}`}><ChevronDown size={16} className={`transition-transform ${expanded ? 'rotate-180' : ''}`} /></button>
@@ -287,8 +314,8 @@ function TeamWeekUserRow({
 
       {expanded && (
         <div id={`team-week-${user.userId}`} className="team-week-detail space-y-4 border-t border-primary-100 bg-primary-50/40 px-4 pb-4 pt-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-graphite-600"><p>{weekStatusLabel[user.status] || user.status} · {missingText}</p>{selectedDay && <button type="button" className="min-h-11 px-2 font-medium text-primary-800" onClick={() => setSelectedDay(null)}>Visa hela veckan</button>}</div>
-          <ActionPanel user={user} weekStart={weekStart} />
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-graphite-600"><p>{weekStatusLabel[user.status] || user.status} · {missingText}</p>{selectedDay && <button type="button" className="min-h-11 px-2 font-medium text-primary-800" onClick={() => selectDay(null)}>Visa hela veckan</button>}</div>
+          <ActionPanel user={user} weekStart={weekStart} selectedDay={selectedDay} />
 
           <div className="grid gap-4 xl:grid-cols-2">
             <div className="table-wrap overflow-x-auto" role="region" aria-label={`Projektfördelning för ${user.userName}`} tabIndex={0}>
@@ -373,7 +400,7 @@ function DayCell({ day, userName, selected, onSelect }: { day: TeamWeekSummaryDa
   );
 }
 
-function ActionPanel({ user, weekStart }: { user: TeamWeekSummaryUser; weekStart: string }) {
+function ActionPanel({ user, weekStart, selectedDay }: { user: TeamWeekSummaryUser; weekStart: string; selectedDay: string | null }) {
   if (user.attentionStatus === 'APPROVED') {
     return (
       <div className="flex items-center gap-2 border-y border-graphite-200 bg-white px-4 py-3 text-sm text-graphite-600">
@@ -409,7 +436,11 @@ function ActionPanel({ user, weekStart }: { user: TeamWeekSummaryUser; weekStart
             Attestera
           </Link>
         )}
-        <Link to={`/time-entry?${new URLSearchParams({ userId: user.userId, date: weekStart, return: `/team-week?date=${weekStart}` }).toString()}`} className="btn-secondary">
+        <Link to={`/time-entry?${new URLSearchParams({
+          userId: user.userId,
+          date: selectedDay || weekStart,
+          return: `/team-week?${teamWeekParams(weekStart, user.userId, selectedDay)}`,
+        })}`} className="btn-secondary">
           <Clock className="h-4 w-4" />
           Öppna tid
         </Link>

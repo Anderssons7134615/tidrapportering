@@ -104,6 +104,40 @@ test('team day selection keeps full totals, quarter hours and hidden weekend vis
   assert.equal(view.queryByRole('button', { name: 'Visa hela veckan' }), null);
 });
 
+test('team reporting opens the selected day for that person and restores the row on return', async () => {
+  const summary = team('2026-12-28');
+  const person = summary.users[0];
+  person.userId = 'u2';
+  person.userName = 'Sara Lind';
+  person.status = 'DRAFT';
+  person.needsAction = true;
+  person.missingDays = ['2026-12-29'];
+  Object.assign(person.days[1], { hours: 0, status: 'MISSING' });
+  const handler = url => url.pathname.includes('/week-summary/') ? summary : { entries: [] };
+  const { view, router } = setup(Team, { path: '/team-week?date=2026-12-28', handler });
+  const report = page => new URL(page.getByRole('link', { name: 'Öppna tid' }).getAttribute('href'), 'http://localhost').searchParams;
+  fireEvent.click(await view.findByRole('button', { name: /Sara Lind, Tis 2026-12-29/ }));
+  assert.equal(report(view).get('userId'), 'u2');
+  assert.equal(report(view).get('date'), '2026-12-29');
+  assert.equal(router.state.location.pathname + router.state.location.search, report(view).get('return'));
+  fireEvent.click(view.getByRole('button', { name: 'Visa helg' }));
+  fireEvent.click(view.getByRole('button', { name: /Sara Lind, Lör 2027-01-02/ }));
+  assert.equal(report(view).get('date'), '2027-01-02');
+  const back = report(view).get('return');
+  cleanup();
+
+  // After saving, the employee may no longer be in "Behöver åtgärd".
+  person.needsAction = false;
+  const returned = setup(Team, { path: back, handler });
+  assert.equal((await returned.view.findByRole('button', { name: /Sara Lind, Lör 2027-01-02/ })).getAttribute('aria-pressed'), 'true');
+  assert.equal(report(returned.view).get('date'), '2027-01-02');
+  fireEvent.click(returned.view.getByRole('button', { name: 'Dölj helg' }));
+  assert.equal(report(returned.view).get('date'), '2026-12-28');
+  fireEvent.click(returned.view.getByRole('button', { name: /Sara Lind, Tis 2026-12-29/ }));
+  fireEvent.click(returned.view.getByRole('button', { name: 'Visa hela veckan' }));
+  assert.equal(report(returned.view).get('date'), '2026-12-28');
+});
+
 test('team day details load all rows beyond the eight-row summary and recover from a failed request', async () => {
   const summary = team();
   const fullEntries = [...summary.users[0].entries, ...Array.from({ length: 4 }, (_, i) => ({ ...summary.users[0].entries[2], id: `extra-${i}`, hours: 1 }))];
@@ -241,6 +275,98 @@ test('time form reads old cached projects during options failure and preserves u
   assert.equal(saved.hours, 7.25); assert.equal(saved.ownerUserId, 'u1'); assert.equal(saved.projectId, 'p1');
   assert.ok(requested.includes('/api/projects/options'));
   assert.equal(requested.includes('/api/projects'), false);
+});
+
+const colleague = { ...user, id: 'u2', name: 'Sara Lind', role: 'EMPLOYEE' };
+
+function setupReportingForOther(getPeople, { online = true, editing = false } = {}) {
+  const sent = [], days = [];
+  offline.useOfflineStore.setState({ isOnline: online, pendingEntries: [] });
+  const result = setup(TimeEntry, { path: editing ? '/time-entry?id=e1' : '/time-entry?date=2026-10-06&userId=u2', handler: (url, options) => {
+    if (url.pathname === '/api/users') return getPeople();
+    if (url.pathname === '/api/projects/options') return [project];
+    if (url.pathname === '/api/activities') return [{ ...activity, category: 'INTERNAL', name: 'Internt arbete' }];
+    if (url.pathname === '/api/time-entries') { days.push(url.searchParams.get('userId')); return []; }
+    if (url.pathname === '/api/time-entries/e1') return { id: 'e1', userId: 'u2', revision: 1, date: '2026-10-06', hours: 2, activityId: activity.id, status: 'DRAFT' };
+    if (url.pathname === '/api/time-entries/operations') {
+      const body = JSON.parse(options.body);
+      sent.push(body);
+      return { requestKey: body.requestKey, outcome: 'CREATED', resultIds: ['new-entry'] };
+    }
+  } });
+  return { ...result, sent, days };
+}
+
+test('time recipient cannot silently become self while loading or after failure, retry keeps the filled form', async () => {
+  let fail;
+  const response = new Promise(resolve => { fail = resolve; });
+  let attempts = 0;
+  const { view, sent, days } = setupReportingForOther(() => ++attempts === 1 ? response : [user, colleague]);
+  fireEvent.click(await view.findByRole('button', { name: 'Internt arbete' }));
+  fireEvent.click(view.getByRole('button', { name: '2 h' }));
+  const select = view.getByLabelText('Anställd');
+  const save = view.getByRole('button', { name: 'Spara tidrad' });
+  assert.equal(select.value, colleague.id);
+  assert.match(select.selectedOptions[0].textContent, /Hämtar/);
+  assert.equal(save.disabled, true);
+  await act(async () => { fail(Response.json({ error: 'Nätfel' }, { status: 503 })); });
+  const retry = await view.findByRole('button', { name: 'Hämta personallistan igen' });
+  assert.equal(select.value, colleague.id);
+  assert.notEqual(select.selectedOptions[0].textContent, 'Jag själv');
+  assert.equal(save.disabled, true);
+  assert.equal(view.getByRole('button', { name: 'Kopiera från dag' }).disabled, true);
+  await act(async () => { fireEvent.submit(save.form); });
+  assert.equal(sent.length, 0);
+  assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+  assert.deepEqual(days, []);
+  fireEvent.click(retry);
+  await waitFor(() => assert.equal(select.selectedOptions[0].textContent, colleague.name));
+  assert.deepEqual(days, [colleague.id]);
+  assert.equal(view.getByLabelText('Antal timmar').value, '2');
+  fireEvent.click(save);
+  await waitFor(() => assert.equal(sent.length, 1));
+  assert.equal(sent[0].payload.userId, colleague.id);
+  assert.equal(sent[0].payload.hours, 2);
+});
+
+test('unknown recipient blocks offline writes until the user deliberately chooses self', async () => {
+  const { view } = setupReportingForOther(() => [user, { ...colleague, role: 'ACCOUNTANT' }], { online: false });
+  fireEvent.click(await view.findByRole('button', { name: 'Internt arbete' }));
+  fireEvent.click(view.getByRole('button', { name: '2 h' }));
+  const save = view.getByRole('button', { name: 'Spara tidrad' });
+  assert.equal(save.disabled, true);
+  await act(async () => { fireEvent.submit(save.form); });
+  assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+  fireEvent.change(view.getByLabelText('Anställd'), { target: { value: '' } });
+  fireEvent.click(save);
+  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries[0]?.write.payload.userId, user.id));
+});
+
+test('cached names stay paired with the right offline recipient if a directory refresh fails', async () => {
+  localStorage.setItem('tidapp-reference-users:u1', JSON.stringify([user, colleague]));
+  const { view } = setupReportingForOther(() => Response.json({ error: 'Nätfel' }, { status: 503 }), { online: false });
+  await view.findByText('Visar senast hämtade personallista.');
+  assert.equal(view.getByLabelText('Anställd').selectedOptions[0].textContent, colleague.name);
+  fireEvent.click(await view.findByRole('button', { name: 'Internt arbete' }));
+  fireEvent.click(view.getByRole('button', { name: '2 h' }));
+  fireEvent.click(view.getByRole('button', { name: 'Spara tidrad' }));
+  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries[0]?.write.payload.userId, colleague.id));
+});
+
+test('a missing name also blocks edits, including after a directory refresh', async () => {
+  let people = [user, colleague];
+  const { view, cache, sent } = setupReportingForOther(() => people, { editing: true });
+  const select = await view.findByLabelText('Anställd');
+  const save = view.getByRole('button', { name: 'Uppdatera tidrad' });
+  await waitFor(() => assert.equal(select.selectedOptions[0].textContent, colleague.name));
+  assert.equal(save.disabled, false);
+  people = [user];
+  await act(() => cache.invalidateQueries({ queryKey: ['users'] }));
+  await waitFor(() => assert.equal(save.disabled, true));
+  assert.equal(select.value, colleague.id);
+  await act(async () => { fireEvent.submit(save.form); });
+  assert.equal(sent.length, 0);
+  assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
 });
 
 test('confirming an approval invalidates a previously cached payroll report and week', async () => {
@@ -392,16 +518,84 @@ test('week follows browser back and forward and preserves the selected employee'
   const { view, router } = setup(WeekView, { path: '/week?date=2026-10-05&userId=u2', handler: url => {
     assert.equal(url.searchParams.get('userId'), 'u2');
     assert.match(url.pathname, /\/time-entries\/week\/2026-10-(05|12)$/);
-    return { entries: [], summary: { totalHours: 0 }, weekLock: null };
+    return { weekUser: colleague, entries: [], summary: { totalHours: 0 }, weekLock: null };
   } });
-  await view.findByRole('heading', { name: 'Vecka 41' });
+  await view.findByRole('heading', { name: 'Sara Lind · vecka 41' });
   fireEvent.click(view.getByRole('button', { name: 'Nästa vecka' }));
-  await view.findByRole('heading', { name: 'Vecka 42' });
+  await view.findByRole('heading', { name: 'Sara Lind · vecka 42' });
   assert.equal(router.state.location.search, '?date=2026-10-12&userId=u2');
   await act(() => router.navigate(-1));
-  await view.findByRole('heading', { name: 'Vecka 41' });
+  await view.findByRole('heading', { name: 'Sara Lind · vecka 41' });
   await act(() => router.navigate(1));
-  await view.findByRole('heading', { name: 'Vecka 42' });
+  await view.findByRole('heading', { name: 'Sara Lind · vecka 42' });
+});
+
+test('a colleague week shows the person in the header and deletion, and returns to my own week on the same date', async () => {
+  const entry = { id: 'e1', userId: colleague.id, revision: 1, date: '2026-10-06', hours: 7.25, project, activity, status: 'DRAFT' };
+  const { view, router } = setup(WeekView, { shell: true, path: '/week?date=2026-10-05&userId=u2', handler: url => {
+    if (url.pathname === '/api/time-entries/week/2026-10-05') return url.searchParams.has('userId')
+      ? { weekUser: colleague, entries: [entry], summary: { totalHours: 7.25 } }
+      : { entries: [], summary: { totalHours: 0 } };
+  } });
+  await view.findByRole('heading', { name: 'Sara Lind · vecka 41' });
+  assert.equal(view.queryAllByRole('link', { name: 'Min vecka', current: 'page' }).length, 0);
+  fireEvent.click(view.getByRole('button', { name: 'Ta bort tidrad' }));
+  const dialog = view.getByRole('dialog');
+  for (const text of ['Sara Lind', '6 oktober 2026', '7,25 h', '0042', 'Montageprojekt']) assert.ok(dialog.textContent.includes(text), text);
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Avbryt' }));
+  fireEvent.click(view.getByRole('link', { name: 'Visa min vecka' }));
+  await view.findByRole('heading', { name: 'Vecka 41' });
+  assert.equal(router.state.location.search, '?date=2026-10-05');
+  assert.equal(view.queryAllByRole('button', { name: 'Ta bort tidrad' }).length, 0);
+  assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+});
+
+test('vacation names the employee even on an empty week and cannot carry a confirmation across people', async () => {
+  offline.useOfflineStore.setState({ isOnline: false });
+  const { view, router } = setup(WeekView, { path: '/week?date=2026-10-05&userId=u2', handler: url => ({
+    weekUser: url.searchParams.has('userId') ? colleague : undefined, entries: [], summary: { totalHours: 0 },
+  }) });
+  fireEvent.click(await view.findByRole('button', { name: 'Rapportera hel vecka' }));
+  const dialog = view.getByRole('dialog');
+  assert.match(dialog.textContent, /Sara Lind/);
+  assert.match(dialog.textContent, /5 oktober till 9 oktober 2026/);
+  assert.match(dialog.textContent, /40 timmar/);
+  await act(() => router.navigate('/week?date=2026-10-05'));
+  await view.findByRole('heading', { name: 'Vecka 41' });
+  assert.equal(view.queryAllByRole('dialog').length, 0);
+  fireEvent.click(view.getByRole('button', { name: 'Rapportera hel vecka' }));
+  assert.match(view.getByRole('dialog').textContent, /Testperson/);
+  assert.doesNotMatch(view.getByRole('dialog').textContent, /Sara Lind/);
+  assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+});
+
+test('vacation confirmation and saved operation use the same person and week', async () => {
+  offline.useOfflineStore.setState({ isOnline: false });
+  const { view } = setup(WeekView, { path: '/week?date=2026-10-07&userId=u2', handler: () => ({
+    weekUser: colleague, entries: [], summary: { totalHours: 0 },
+  }) });
+  fireEvent.click(await view.findByRole('button', { name: 'Rapportera hel vecka' }));
+  const dialog = view.getByRole('dialog');
+  assert.match(dialog.textContent, /Sara Lind/);
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Rapportera 40 h' }));
+  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+  assert.deepEqual(offline.useOfflineStore.getState().pendingEntries[0].write, {
+    operation: 'WEEK_VACATION', payload: { weekStart: '2026-10-05', userId: 'u2', hoursPerDay: 8 },
+  });
+});
+
+test('a week with missing or mismatched identity cannot be mistaken for my own week', async () => {
+  for (const response of [{}, { weekUser: user }, { weekUser: colleague, entries: [{ userId: user.id, date: '2026-10-06', hours: 2 }] },
+    { weekUser: colleague, weekLock: { userId: user.id, status: 'DRAFT' } }]) {
+    const { view } = setup(WeekView, { path: '/week?date=2026-10-05&userId=u2', handler: () => ({
+      entries: [], summary: { totalHours: 0 }, ...response,
+    }) });
+    await view.findByText('Kunde inte bekräfta vems vecka det är');
+    assert.equal(view.queryAllByRole('button', { name: 'Rapportera hel vecka' }).length, 0);
+    assert.equal(view.queryAllByRole('link', { name: 'Rapportera' }).length, 0);
+    assert.ok(view.getByRole('button', { name: 'Försök igen' }));
+    cleanup();
+  }
 });
 
 test('invalid week dates fall back to the current week without rolling into another month', async () => {
@@ -440,7 +634,7 @@ test('week resubmission waits for pending changes and cannot submit another pers
   offline.useOfflineStore.setState({ isOnline: false });
   writes.enqueueTimeWrite({ operation: 'DELETE', id: 'e1', revision: 4 });
   offline.useOfflineStore.setState({ isOnline: true });
-  const handler = url => { assert.equal(url.pathname, '/api/time-entries/week/2026-10-05'); return { entries: [], summary: { totalHours: 40 }, weekLock: { status: 'DRAFT' } }; };
+  const handler = url => { assert.equal(url.pathname, '/api/time-entries/week/2026-10-05'); return { weekUser: url.searchParams.has('userId') ? colleague : undefined, entries: [], summary: { totalHours: 40 }, weekLock: { status: 'DRAFT' } }; };
   const first = setup(WeekView, { path: '/week?date=2026-10-05', handler });
   assert.equal((await first.view.findByRole('button', { name: 'Skicka in veckan igen' })).disabled, true);
   cleanup();
@@ -568,9 +762,9 @@ test('an unchanged checkbox in an older user dialog does not overwrite a newer p
 test('missing-day shortcuts preserve an employee selected by the supervisor and disappear after approval', async () => {
   for (const status of ['SUBMITTED', 'APPROVED']) {
     const { view } = setup(WeekView, { path: '/week?date=2025-01-08&userId=u2', handler: () => ({
-      entries: [], summary: { totalHours: 0 }, weekLock: { status, userId: 'u2' },
+      weekUser: colleague, entries: [], summary: { totalHours: 0 }, weekLock: { status, userId: 'u2' },
     }) });
-    await view.findByRole('heading', { name: 'Vecka 2' });
+    await view.findByRole('heading', { name: 'Sara Lind · vecka 2' });
     const links = view.queryAllByRole('link', { name: /^Fyll i tisdag/ });
     if (status === 'SUBMITTED') {
       const url = new URL(links[0].getAttribute('href'), 'http://localhost');

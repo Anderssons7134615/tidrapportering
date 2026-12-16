@@ -1,5 +1,6 @@
 import { PendingTimeWrites } from './PendingTimeWrites';
 import { ownsOperation } from '../services/timeWriteQueue';
+import { otherWeekUserId } from '../utils/timeLinks';
 import { Outlet, Link, useNavigate, useLocation } from 'react-router-dom';
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -42,8 +43,10 @@ export default function Layout() {
 
   const role = user?.role as Role | undefined;
   const { navigation: filteredNavItems, mobile: filteredBottomTabs } = navigationFor(role);
-  const activePath = activeNavigationPath(location.pathname, role);
-  const activeItem = filteredNavItems.find((item) => item.to === activePath);
+  const otherWeek = location.pathname === '/week' && otherWeekUserId(user, new URLSearchParams(location.search));
+  const activePath = otherWeek ? undefined : activeNavigationPath(location.pathname, role);
+  const activeItem = otherWeek ? { label: 'Medarbetarens vecka', group: 'management' as const }
+    : filteredNavItems.find((item) => item.to === activePath);
   const pendingEntryCount = pendingEntries.filter((entry) => ownsOperation(entry)).length;
   const syncIssues = pendingEntries.filter((entry) => ownsOperation(entry) && entry.syncError);
   const legacySyncIssues = syncIssues.filter((entry) => entry.syncErrorCode === 'LEGACY_SYNC_REQUIRES_REVIEW');

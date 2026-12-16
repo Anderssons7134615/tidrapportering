@@ -31,6 +31,52 @@ test('copy day validates dates, revisions, selection and hours before any writes
   }
 });
 
+test('an empty week identifies a colleague only for managers in the same company', async t => {
+  const app = Fastify();
+  let actor = { ...employee, id: 'manager', role: 'SUPERVISOR' };
+  app.decorate('authenticate', async (request: any) => { request.user = actor; });
+  await app.register(timeEntryRoutes, { prefix: '/time' });
+  t.after(() => app.close());
+  const requested: string[] = [];
+  const lookup = prisma.user.findFirst, entries = prisma.timeEntry.findMany;
+  const lock = prisma.weekLock.findUnique, approvedLock = prisma.weekLock.findFirst;
+  t.after(() => {
+    prisma.user.findFirst = lookup;
+    prisma.timeEntry.findMany = entries;
+    prisma.weekLock.findUnique = lock;
+    prisma.weekLock.findFirst = approvedLock;
+  });
+  (prisma.user as any).findFirst = async ({ where, select }: any) => {
+    assert.equal(where.companyId, actor.companyId);
+    assert.equal(where.id, employee.id);
+    if (actor.role === 'SUPERVISOR' || actor.role === 'ADMIN') assert.deepEqual(select, { id: true, name: true });
+    return where.companyId === employee.companyId ? row.user : null;
+  };
+  (prisma.timeEntry as any).findMany = async ({ where }: any) => { requested.push(where.userId); return []; };
+  (prisma.weekLock as any).findUnique = async () => null;
+  (prisma.weekLock as any).findFirst = async () => null;
+  const read = () => app.inject({ method: 'GET', url: '/time/week/2026-08-10?userId=employee-1' });
+  for (const role of ['SUPERVISOR', 'ADMIN']) {
+    actor = { ...actor, role };
+    const response = await read();
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.json().weekUser, row.user);
+    assert.deepEqual(response.json().entries, []);
+  }
+  actor = { ...actor, companyId: 'company-b' };
+  assert.equal((await read()).statusCode, 404);
+  assert.deepEqual(requested, [employee.id, employee.id]);
+  actor = { ...employee, id: 'other-employee' };
+  const ownWeek = await read();
+  assert.equal(ownWeek.statusCode, 200);
+  assert.equal(ownWeek.json().weekUser, undefined);
+  assert.equal(requested.at(-1), actor.id);
+  actor = { ...actor, role: 'ACCOUNTANT' };
+  const approvedOnly = await read();
+  assert.equal(approvedOnly.statusCode, 200);
+  assert.equal(approvedOnly.json().weekUser, undefined);
+});
+
 test('employee list, week and detail routes never return raw time-entry fields', async () => {
   const findMany = (prisma.timeEntry as any).findMany;
   const findFirst = (prisma.timeEntry as any).findFirst;

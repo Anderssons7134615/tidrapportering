@@ -1,4 +1,5 @@
 import { parseDateOnlyLocal, toDateInputValue } from './format.ts';
+import type { User } from '../types';
 
 const stockholmDate = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Europe/Stockholm', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -10,6 +11,12 @@ export function todayInStockholm(now = new Date()) {
 
 export function validDateKey(value: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && toDateInputValue(value) === value;
+}
+
+export function otherWeekUserId(user: User | null, params: URLSearchParams) {
+  if (user?.role !== 'ADMIN' && user?.role !== 'SUPERVISOR') return null;
+  const id = params.get('userId');
+  return id && id !== user.id ? id : null;
 }
 
 export function missingReportingDays(weekStart: string, reported: Set<string>, now = new Date()) {

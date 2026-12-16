@@ -445,6 +445,7 @@ export type DashboardDrilldownData =
   | DashboardWeeklyUserDrilldown;
 
 export interface WeekData {
+  weekUser?: Pick<User, 'id' | 'name'>;
   entries: TimeEntry[];
   weekLock?: WeekLock;
   summary: {

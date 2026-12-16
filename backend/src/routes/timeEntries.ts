@@ -400,13 +400,16 @@ const timeEntryRoutes: FastifyPluginAsync = async (fastify) => {
       ? request.user.id
       : (userId || request.user.id);
 
+    let weekUser: { id: string; name: string } | undefined;
     if (targetUserId !== request.user.id) {
+      const showName = request.user.role === 'ADMIN' || request.user.role === 'SUPERVISOR';
       const targetUser = await prisma.user.findFirst({
         where: { id: targetUserId, companyId: request.user.companyId },
-        select: { id: true },
+        select: { id: true, name: showName },
       });
 
       if (!targetUser) return reply.status(404).send({ error: 'Användare hittades inte' });
+      if (showName) weekUser = { id: targetUser.id, name: targetUser.name };
     }
 
     const entries = await prisma.timeEntry.findMany({
@@ -480,6 +483,7 @@ const timeEntryRoutes: FastifyPluginAsync = async (fastify) => {
     });
 
     return {
+      weekUser,
       entries: request.user.role !== 'ADMIN' ? entries.map(toEmployeeTimeEntry) : entries,
       weekLock,
       summary: {
