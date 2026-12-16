@@ -1,3 +1,11 @@
+import type { Project } from '../types';
+
+const projectStatusLabels = { PLANNED: 'Planerad', ONGOING: 'Pågående', COMPLETED: 'Avslutad' };
+
+export function formatProjectStatus(project: Pick<Project, 'active' | 'status'>) {
+  return project.active ? projectStatusLabels[project.status] : 'Arkiverad';
+}
+
 export function formatHours(value?: number | null) {
   return `${(value || 0).toLocaleString('sv-SE', { maximumFractionDigits: 2 })} h`;
 }

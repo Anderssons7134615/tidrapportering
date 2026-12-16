@@ -85,7 +85,7 @@ export function ProjectDialog({ project, onClose, onSaved }: { project?: Editabl
           <ProjectField name="site" label="Arbetsplats" defaultValue={project?.site || ''} />
           {customersFailed && <div className="sm:col-span-2 text-sm text-rose-700" role="alert">Kundlistan kunde inte hämtas. Nuvarande kund behålls. <button type="button" className="min-h-11 px-2 underline" onClick={() => void retryCustomers()}>Försök igen</button></div>}
           {!employeeCreate && <>
-          <label><span className="label">Status</span><select name="status" className="input" defaultValue={project?.status || 'PLANNED'}><option value="PLANNED">Planerad</option><option value="ONGOING">Pågående</option><option value="COMPLETED">Avslutad</option></select></label>
+          <label><span className="label">{project?.active === false ? 'Status vid återställning' : 'Status'}</span><select name="status" className="input" defaultValue={project?.status || 'PLANNED'}><option value="PLANNED">Planerad</option><option value="ONGOING">Pågående</option><option value="COMPLETED">Avslutad</option></select></label>
 
           <label className="sm:col-span-2"><span className="label">Anteckningar</span><textarea name="notes" className="input min-h-24" defaultValue={project?.notes || ''} /></label>
           <label className="sm:col-span-2 flex min-h-11 items-center gap-3 border-t border-graphite-200 py-3 text-sm"><input name="employeeCanSeeResults" type="checkbox" defaultChecked={project?.employeeCanSeeResults || false} /><span>Visa attesterade projekttimmar för medarbetare</span></label>

@@ -55,14 +55,109 @@ function setup({ path = '/projects', role = 'ADMIN', count = 3, handler } = {}) 
   return { view: render(React.createElement(QueryClientProvider, { client }, React.createElement(MemoryRouter, { initialEntries: [path] }, React.createElement(App)))), client };
 }
 
-test('real projects route is the workspace and includes all 251 original project IDs, including archives, without writes', async () => {
+test('the workspace opens with active projects and keeps all 251 original IDs in separate lists without writes', async () => {
   const { view } = setup({ count: 251 });
-  await view.findByRole('heading', { name: 'Projektarbetsyta' });
-  const directory = within(view.getByRole('region', { name: 'Projektlista' }));
-  await waitFor(() => assert.equal(directory.getAllByRole('link').length, 251));
-  assert.deepEqual(new Set(directory.getAllByRole('link').map(link => link.getAttribute('href').split('?')[0])), new Set(records.map(p => `/projects/${p.id}`)));
+  const directory = within(await view.findByRole('region', { name: 'Projektlista' }));
+  const filter = view.getByRole('combobox', { name: 'Projekturval' });
+  const paths = () => directory.getAllByRole('link').map(link => link.getAttribute('href').split('?')[0]);
+  assert.equal(filter.value, 'active');
+  assert.deepEqual(paths(), records.filter(p => p.active).map(p => `/projects/${p.id}`));
+  assert.ok(view.getByText('126 aktiva projekt'));
+  fireEvent.change(filter, { target: { value: 'archived' } });
+  assert.deepEqual(paths(), records.filter(p => !p.active).map(p => `/projects/${p.id}`));
+  assert.ok(view.getByText('125 arkiverade projekt'));
+  fireEvent.click(view.getByRole('button', { name: 'Rensa urval' }));
+  assert.equal(filter.value, 'active');
+  assert.equal(paths().length, 126);
   assert.equal(requests.every(request => request.method === 'GET'), true);
   assert.equal(requests.some(request => /economy|project-portfolio|materials|supplier-invoices|project-control/.test(request.path)), false);
+});
+
+test('planned projects, tasks and notes never include archived work, even from an old all-projects link', async () => {
+  const { view } = setup({ role: 'SUPERVISOR', path: '/projects?scope=all&status=PLANNED&customerId=c1', handler: path => {
+    if (path !== '/api/project-workspace') return;
+    for (const project of records.slice(0, 2)) {
+      project.status = 'PLANNED';
+      project.notes = 'Historik ' + project.code;
+      project.tasks = [{ id: 't' + project.code, title: 'Montage ' + project.code, status: 'TODO', dueDate: '2099-12-01' }];
+    }
+  } });
+  const directory = within(await view.findByRole('region', { name: 'Projektlista' }));
+  const filter = view.getByRole('combobox', { name: 'Projekturval' });
+  assert.equal(filter.value, 'PLANNED');
+  assert.ok(view.getByText('1 av 2 aktiva projekt'));
+  assert.equal(directory.getAllByRole('link').length, 1);
+  assert.ok(directory.getByText('Provprojekt 0'));
+  fireEvent.click(view.getByRole('button', { name: 'Att göra' }));
+  assert.ok(view.getByText('1 uppgift'));
+  assert.ok(directory.getByText('Montage 0000'));
+  assert.equal(directory.queryAllByText('Montage 0001').length, 0);
+  fireEvent.click(view.getByRole('button', { name: 'Anteckningar' }));
+  assert.ok(view.getByText('1 anteckning'));
+  assert.ok(directory.getByText('Historik 0000'));
+  assert.equal(directory.queryAllByText('Historik 0001').length, 0);
+  fireEvent.change(view.getByRole('searchbox'), { target: { value: 'Historik 0001' } });
+  assert.ok(view.getByText('0 anteckningar'));
+  assert.equal(directory.queryAllByText('Historik 0001').length, 0);
+  fireEvent.change(filter, { target: { value: 'archived' } });
+  assert.ok(directory.getByText('Historik 0001'));
+  fireEvent.click(view.getByRole('button', { name: 'Projekt' }));
+  const row = directory.getByRole('link', { name: /Provprojekt 1/ });
+  assert.match(row.textContent, /Arkiverad/);
+  assert.doesNotMatch(row.textContent, /Planerad/);
+  const url = new URL(row.getAttribute('href'), 'http://localhost');
+  assert.equal(url.searchParams.get('customerId'), 'c1');
+  assert.equal(url.searchParams.get('q'), 'Historik 0001');
+  assert.equal(url.searchParams.has('status'), false);
+  fireEvent.click(row);
+  assert.ok(await view.findByRole('heading', { name: 'Provprojekt 1' }));
+  fireEvent.change(filter, { target: { value: 'active' } });
+  assert.equal(view.queryAllByRole('heading', { name: 'Provprojekt 1' }).length, 0);
+  assert.equal(view.getByRole('searchbox').value, 'Historik 0001');
+  assert.equal(requests.some(request => request.method !== 'GET'), false);
+});
+
+test('direct and legacy archive links keep the archive on return, but clearing brings back active work', async () => {
+  for (const path of ['/projects/p-1', '/projects/p-1?archived=1&customerId=c1', '/projects/p-1?scope=archived&status=PLANNED']) {
+    const { view } = setup({ path });
+    await view.findByRole('heading', { name: 'Provprojekt 1' });
+    assert.equal(view.getByRole('combobox', { name: 'Projekturval' }).value, 'archived');
+    const manage = view.getByRole('link', { name: 'Hantera arkiv' }).getAttribute('href');
+    assert.equal(manage, '/project-register?archived=1&manage=1' + (path.includes('customerId') ? '&customerId=c1' : ''));
+    assert.equal(view.getByRole('link', { name: 'Gå till arkivhanteringen' }).getAttribute('href'), manage + '&q=0001');
+    fireEvent.click(view.getByRole('link', { name: 'Till projektlistan' }));
+    const list = within(view.getByRole('region', { name: 'Projektlista' }));
+    assert.equal(list.getAllByRole('link').length, 1);
+    assert.ok(list.getByText('Provprojekt 1'));
+    fireEvent.click(list.getByRole('link'));
+    fireEvent.click(view.getByRole('button', { name: 'Rensa urval' }));
+    assert.equal(view.queryAllByText('Provprojekt 1').length, 0);
+    assert.equal(list.getAllByRole('link').length, 2);
+    cleanup();
+  }
+});
+
+test('editing an archived project explains its saved status without restoring it', async () => {
+  const { view } = setup({ path: '/projects?archived=1', handler: path => {
+    if (path === '/api/customers') return [];
+    if (path === '/api/project-workspace') records[1].status = 'PLANNED';
+  } });
+  fireEvent.click(await view.findByRole('button', { name: /Redigera 0001/ }));
+  const dialog = within(view.getByRole('dialog'));
+  assert.equal(dialog.getByRole('combobox', { name: 'Status vid återställning' }).value, 'PLANNED');
+  fireEvent.click(dialog.getByRole('button', { name: 'Spara ändringar' }));
+  assert.equal(requests.some(r => r.method !== 'GET'), false);
+  assert.equal(records[1].active, false);
+});
+
+test('employees cannot select archives or open archived details even with a stale list and a direct link', async () => {
+  const { view } = setup({ role: 'EMPLOYEE', path: '/projects/p-1?scope=archived&archived=1' });
+  const list = within(await view.findByRole('region', { name: 'Projektlista' }));
+  assert.equal(view.queryAllByRole('option', { name: /Arkiverade/ }).length, 0);
+  assert.equal(view.queryAllByText('Provprojekt 1').length, 0);
+  assert.ok(view.getByText('Projektet kunde inte hittas'));
+  assert.equal(list.getAllByRole('link').length, 2);
+  assert.equal(view.queryAllByRole('link', { name: /Hantera/ }).length, 0);
 });
 
 test('a supervisor can edit a different row in place without losing the selection, filters or keyboard focus', async () => {

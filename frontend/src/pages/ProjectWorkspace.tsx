@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, ArrowUpRight, CheckSquare, ChevronRight, Clock, Edit2, FolderKanban, MessageSquareText, Plus, Search } from 'lucide-react';
 import toast from 'react-hot-toast';
@@ -12,21 +12,31 @@ import { IdentityMark } from '../components/ui/IdentityMark';
 import { ProjectDialog } from '../components/ProjectDialog';
 import { QueryError } from '../components/ui/QueryError';
 import { ListSkeleton } from '../components/ui/Skeleton';
-import { formatDate, formatHours } from '../utils/format';
+import { formatDate, formatHours, formatProjectStatus } from '../utils/format';
 import { todayInStockholm } from '../utils/timeLinks';
 import { refreshProjectQueries } from '../utils/projectQueries';
 import './ProjectWorkspace.css';
 import { TaskDialog } from '../components/TaskDialog';
 
-const statusLabel = { PLANNED: 'Planerad', ONGOING: 'Pågående', COMPLETED: 'Avslutad' };
 const statusTone = { PLANNED: 'gray', ONGOING: 'blue', COMPLETED: 'green' } as const;
 const updateLabel: Record<ProjectUpdateType, string> = { NOTE: 'Anteckning', STATUS: 'Lägesuppdatering', NEXT_STEP: 'Nästa steg', RISK: 'Risk', DECISION: 'Beslut' };
 const taskLabel: Record<ProjectTaskStatus, string> = { TODO: 'Att göra', IN_PROGRESS: 'Pågår', WAITING: 'Väntar', DONE: 'Klar' };
 const panelTabs = [{ id: 'overview', label: 'Översikt' }, { id: 'tasks', label: 'Att göra' }, { id: 'notes', label: 'Anteckningar' }, { id: 'hours', label: 'Tid' }];
 type NoteRow = { project: WorkspaceProject; update: ProjectUpdate | null };
 
+function projectFilterParams(params: URLSearchParams, filter: string) {
+  const next = new URLSearchParams(params);
+  next.delete('archived');
+  if (filter === 'archived') next.set('scope', 'archived');
+  else if (next.get('scope') !== 'active') next.delete('scope');
+  if (filter === 'active' || filter === 'archived') next.delete('status');
+  else next.set('status', filter);
+  return next;
+}
+
 export default function ProjectWorkspace() {
   const { id } = useParams();
+  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const { user } = useAuthStore();
   const manager = user?.role === 'ADMIN' || user?.role === 'SUPERVISOR';
@@ -43,28 +53,52 @@ export default function ProjectWorkspace() {
   };
   const workspace = useQuery({ queryKey: ['project-workspace', user?.companyId, user?.id, user?.role], queryFn: projectTasksApi.workspace, refetchOnMount: 'always', refetchInterval: 60_000 });
   const projects = workspace.data?.items || [];
-  const selected = projects.find(project => project.id === id);
+  const selected = projects.find(project => project.id === id && (manager || project.active));
   const q = params.get('q') || '';
-  const scope = manager ? params.get('scope') || (params.get('archived') === '1' ? 'archived' : 'all') : 'active';
+  // A direct project link can predate archiving. Keep its list and back link in the same scope.
+  const archived = manager && (selected ? !selected.active : params.get('scope') === 'archived' || params.get('archived') === '1');
+  const requestedStatus = params.get('status') || '';
+  const status = !archived && Object.keys(statusTone).includes(requestedStatus) ? requestedStatus : '';
+  const filter = archived ? 'archived' : status || 'active';
   const view = params.get('view') || 'projects';
   const tab = panelTabs.some(item => item.id === params.get('tab')) ? params.get('tab')! : 'overview';
-  const status = params.get('status') || '';
+  const changeFilter = (value: string) => {
+    const next = projectFilterParams(params, value);
+    const switchingArchive = (value === 'archived') !== archived;
+    if (selected && (switchingArchive || (next.has('status') && selected.status !== value))) {
+      next.delete('tab');
+      navigate({ pathname: '/projects', search: next.toString() }, { replace: true });
+    } else {
+      setParams(next, { replace: true });
+    }
+  };
   const setParam = (key: string, value: string) => setParams(current => {
     const next = new URLSearchParams(current);
     if (value) next.set(key, value); else next.delete(key);
-    if (key === 'scope') next.delete('archived');
     return next;
   }, { replace: true });
   const path = (projectId?: string, panelTab?: string) => {
-    const next = new URLSearchParams(params);
+    const next = projectFilterParams(params, filter);
     if (panelTab) next.set('tab', panelTab);
     return `/projects${projectId ? `/${encodeURIComponent(projectId)}` : ''}${next.size ? `?${next}` : ''}`;
   };
-  const shown = projects.filter(project => {
-    if (scope === 'active' && !project.active || scope === 'archived' && project.active) return false;
+  const managementPath = (code?: string) => {
+    const next = new URLSearchParams(archived ? 'archived=1&manage=1' : 'manage=1');
+    for (const key of ['customerId', 'internal']) {
+      if (params.has(key)) next.set(key, params.get(key)!);
+    }
+    if (code) next.set('q', code.slice(0, 100));
+    return `/project-register?${next}`;
+  };
+  const scopedProjects = projects.filter(project => {
+    if (archived ? project.active : !project.active) return false;
     if (params.has('customerId') && project.customer?.id !== params.get('customerId')) return false;
     if (params.has('internal') && (params.get('internal') !== '1' || params.has('customerId') || project.customer)) return false;
+    return true;
+  });
+  const shown = scopedProjects.filter(project => {
     if (status && project.status !== status) return false;
+    if (!q) return true;
     const text = [project.name, project.code, project.site, project.customer?.name, project.notes, ...project.tasks.flatMap(task => [task.title, task.note]), ...project.updates.map(update => update.content)].join(' ').toLocaleLowerCase('sv');
     return text.includes(q.toLocaleLowerCase('sv'));
   });
@@ -74,7 +108,11 @@ export default function ProjectWorkspace() {
   const updates = shown.flatMap<NoteRow>(project => [...project.updates.map(update => ({ project, update })), ...(project.notes ? [{ project, update: null }] : [])])
     .filter(({ project, update }) => matchesIdentity(project) || matches(update ? update.content : project.notes))
     .sort((a, b) => (b.update?.occurredAt || '').localeCompare(a.update?.occurredAt || ''));
-  const clear = () => setParams(new URLSearchParams());
+  const projectLabel = archived
+    ? scopedProjects.length === 1 ? 'arkiverat projekt' : 'arkiverade projekt'
+    : scopedProjects.length === 1 ? 'aktivt projekt' : 'aktiva projekt';
+  const projectCount = shown.length === scopedProjects.length ? shown.length : `${shown.length} av ${scopedProjects.length}`;
+  const clear = () => archived && id ? navigate('/projects', { replace: true }) : setParams(new URLSearchParams());
   useEffect(() => { setAddition(null); setProjectEditor(null); }, [id]);
   useLayoutEffect(() => {
     const singleColumn = window.matchMedia('(max-width: 1279px)').matches;
@@ -118,17 +156,28 @@ export default function ProjectWorkspace() {
       </div>
       <div className="workspace-directory-tools flex flex-wrap gap-2 pt-4">
         <label className="relative min-w-0 flex-1 basis-56"><span className="sr-only">Sök i arbetsytan</span><Search size={16} aria-hidden="true" className="pointer-events-none absolute left-3 top-3.5 text-graphite-400" /><input type="search" className="input pl-9" value={q} onChange={event => setParam('q', event.target.value)} placeholder="Sök projekt, kund eller text" /></label>
-        {manager && <label><span className="sr-only">Projekturval</span><select className="input" value={scope} onChange={event => setParam('scope', event.target.value)}><option value="all">Alla projekt</option><option value="active">Aktiva projekt</option><option value="archived">Arkiverade projekt</option></select></label>}
-        <label><span className="sr-only">Projektstatus</span><select className="input" value={status} onChange={event => setParam('status', event.target.value)}><option value="">Alla statusar</option><option value="PLANNED">Planerade</option><option value="ONGOING">Pågående</option><option value="COMPLETED">Avslutade</option></select></label>
-        {(q || status || scope !== (manager ? 'all' : 'active') || params.has('customerId') || params.has('internal')) && <button className="btn-secondary" onClick={clear}>Rensa urval</button>}
+        <label className="grow sm:grow-0">
+          <span className="sr-only">Projekturval</span>
+          <select className="input" value={filter} onChange={event => changeFilter(event.target.value)}>
+            <option value="active">Aktiva projekt</option>
+            <option value="PLANNED">Planerade</option>
+            <option value="ONGOING">Pågående</option>
+            <option value="COMPLETED">Avslutade</option>
+            {manager && <option value="archived">Arkiverade</option>}
+          </select>
+        </label>
+        {(q || status || archived || params.has('customerId') || params.has('internal')) && <button className="btn-secondary" onClick={clear}>Rensa urval</button>}
       </div>
       <div className="workspace-directory-tools flex min-h-11 flex-wrap items-center justify-between gap-x-3">
         <p className="text-xs text-graphite-600" role="status">
-          {shown.length !== projects.length && `${shown.length} av `}{projects.length} projekt
-          {scope === 'all' && manager && <span className="hidden sm:inline"> · inklusive arkiverade</span>}
+          {view === 'tasks' ? `${tasks.length} ${tasks.length === 1 ? 'uppgift' : 'uppgifter'}`
+            : view === 'notes' ? `${updates.length} ${updates.length === 1 ? 'anteckning' : 'anteckningar'}`
+            : `${projectCount} ${projectLabel}`}
           {workspace.isFetching && ' · Uppdaterar…'}
         </p>
-        {manager && <Link className="workspace-register-link" to="/project-register">Hantera och arkivera<ArrowUpRight size={14} aria-hidden="true" /></Link>}
+        {manager && <Link className="workspace-register-link" to={managementPath()}>
+          {archived ? 'Hantera arkiv' : 'Hantera och arkivera'}<ArrowUpRight size={14} aria-hidden="true" />
+        </Link>}
       </div>
       <div className={`workspace-split ${id ? 'workspace-has-selection' : ''}`}>
         <section className="workspace-master" aria-label="Projektlista">
@@ -138,10 +187,10 @@ export default function ProjectWorkspace() {
                 <IdentityMark name={project.customer?.name || 'Intern'} />
                 <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
                   <span className={`block font-semibold ${id === project.id ? 'text-primary-800' : 'text-graphite-950'}`}>{project.name}</span>
-                  <span className="mt-1 block text-xs text-graphite-600">{project.code} · {project.customer?.name || 'Intern'}{project.active ? <span className="sm:hidden"> · {statusLabel[project.status]}</span> : ' · Arkiverad'}</span>
+                  <span className="mt-1 block text-xs text-graphite-600">{project.code} · {project.customer?.name || 'Intern'}<span className="sm:hidden"> · {formatProjectStatus(project)}</span></span>
                 </div>
                 <div className="workspace-row-meta">
-                  <StatusBadge quiet label={statusLabel[project.status]} tone={statusTone[project.status]} />
+                  <StatusBadge quiet label={formatProjectStatus(project)} tone={project.active ? statusTone[project.status] : 'gray'} />
                   <span className="text-xs tabular-nums text-graphite-600">{project.hours.reported !== null ? `${formatHours(project.hours.reported)} rapporterat` : project.hours.approved !== null ? `${formatHours(project.hours.approved)} attesterat` : 'Timmar dolda'}</span>
                 </div>
                 {!manager && <ChevronRight size={16} aria-hidden="true" className="shrink-0 text-graphite-400" />}
@@ -154,7 +203,10 @@ export default function ProjectWorkspace() {
                 </button>
               )}
             </div>
-          ))}</div> : <EmptyState title="Inga projekt i urvalet" description="Ändra sökning eller filter. Projekten har inte ändrats." /> : view === 'tasks' ? <TaskRows rows={tasks} manager={manager} path={project => path(project.id, 'tasks')} /> : <NoteRows rows={updates} path={project => path(project.id, 'notes')} />}
+          ))}</div> : <EmptyState
+            title={q || status ? 'Inga projekt matchar' : archived ? 'Inga arkiverade projekt' : 'Inga aktiva projekt'}
+            description={manager && !archived ? 'Ändra urvalet eller välj Arkiverade för att söka i arkivet.' : 'Ändra sökning eller projekturval.'}
+          /> : view === 'tasks' ? <TaskRows rows={tasks} manager={manager} path={project => path(project.id, 'tasks')} /> : <NoteRows rows={updates} path={project => path(project.id, 'notes')} />}
         </section>
         <section ref={inspector} className="workspace-inspector" aria-label="Projektpanel">
           {id && !selected ? <><Link to={path()} className="btn-secondary"><ArrowLeft size={16} />Till projektlistan</Link><EmptyState title="Projektet kunde inte hittas" description="Projektet kan vara arkiverat eller inte tillgängligt för ditt konto." /></> : selected ? <>
@@ -166,8 +218,11 @@ export default function ProjectWorkspace() {
               </div>
               {manager && <button type="button" className="btn-secondary" aria-label={`Redigera ${selected.name}`} aria-haspopup="dialog" onClick={event => openProjectEditor(selected, event.currentTarget)}><Edit2 size={16} aria-hidden="true" />Redigera</button>}
             </div>
-            <div className="flex flex-wrap items-center gap-2"><StatusBadge label={selected.active ? statusLabel[selected.status] : 'Arkiverad'} tone={selected.active ? statusTone[selected.status] : 'gray'} />{selected.site && <span className="text-xs text-graphite-600 [overflow-wrap:anywhere]">{selected.site}</span>}</div>
-            {!selected.active && <p className="text-sm text-graphite-600">Arkiverat projekt. Historiken är bevarad. Återställ via Hantera och arkivera om arbetet ska fortsätta.</p>}
+            <div className="flex flex-wrap items-center gap-2"><StatusBadge label={formatProjectStatus(selected)} tone={selected.active ? statusTone[selected.status] : 'gray'} />{selected.site && <span className="text-xs text-graphite-600 [overflow-wrap:anywhere]">{selected.site}</span>}</div>
+            {!selected.active && <div className="flex flex-col items-start text-sm text-graphite-600">
+              <p>Historiken finns kvar. Återställ projektet om arbetet ska fortsätta.</p>
+              <Link className="workspace-text-button" to={managementPath(selected.code)}>Gå till arkivhanteringen<ArrowUpRight size={14} aria-hidden="true" /></Link>
+            </div>}
             {selected.active && (manager || user?.role === 'EMPLOYEE') && <Link
               to={`/time-entry?${new URLSearchParams({ date: todayInStockholm(), projectId: selected.id, return: path(selected.id, tab) })}`}
               className="btn-primary w-full justify-center"

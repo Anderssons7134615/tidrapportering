@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Archive, ArrowLeft, ChevronDown, ChevronRight, Edit2, Plus, RotateCcw, Search, SlidersHorizontal } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { projectTasksApi, projectsApi, usersApi } from '../services/api';
@@ -11,6 +11,7 @@ import { IdentityMark } from '../components/ui/IdentityMark';
 import { ListSkeleton, Skeleton } from '../components/ui/Skeleton';
 import { QueryError } from '../components/ui/QueryError';
 import { ProjectDialog } from '../components/ProjectDialog';
+import { formatProjectStatus } from '../utils/format';
 import { refreshProjectQueries } from '../utils/projectQueries';
 import { TaskDialog, taskStatusLabels } from '../components/TaskDialog';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
@@ -29,11 +30,12 @@ function needsAttention(project: ProjectControlItem) {
 export default function Projects() {
   const [searchParams, setSearchParams] = useSearchParams();
   const archived = searchParams.get('archived') === '1';
-  const setArchived = (value: boolean) => setSearchParams((current) => {
+  const setParam = (key: 'archived' | 'q', value: string) => setSearchParams((current) => {
     const next = new URLSearchParams(current);
-    if (value) next.set('archived', '1'); else next.delete('archived');
+    if (value) next.set(key, value); else next.delete(key);
     return next;
   }, { replace: true });
+  const setArchived = (value: boolean) => setParam('archived', value ? '1' : '');
   const directoryPath = archived ? '/projects?archived=1' : '/projects';
   const customerId = searchParams.get('customerId');
   const customerView = searchParams.has('customerId') || searchParams.has('internal');
@@ -56,7 +58,7 @@ export default function Projects() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmProjects, setConfirmProjects] = useState<ProjectControlItem[]>([]);
   const [batchError, setBatchError] = useState('');
-  const [search, setSearch] = useState('');
+  const search = searchParams.get('q') || '';
   const searchTerm = useDebouncedValue(search);
   const [attentionOnly, setAttentionOnly] = useState(false);
   const [deadline, setDeadline] = useState('');
@@ -64,7 +66,8 @@ export default function Projects() {
   const [assigneeId, setAssigneeId] = useState('');
   const [taskStatus, setTaskStatus] = useState('');
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [managing, setManaging] = useState(false);
+  const openManagement = isManager && searchParams.get('manage') === '1';
+  const [managing, setManaging] = useState(openManagement);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [taskDialog, setTaskDialog] = useState<{ project?: ProjectControlItem; task?: ProjectTask } | null>(null);
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | null>(null);
@@ -72,7 +75,7 @@ export default function Projects() {
   const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['project-control', archived, searchTerm, projectStatus, deadline, assigneeId, taskStatus],
     queryFn: () => projectTasksApi.control({ active: archived ? 'false' : 'true', q: searchTerm || undefined, projectStatus: projectStatus || undefined, deadline: deadline || undefined, assigneeId: assigneeId || undefined, taskStatus: taskStatus || undefined }),
-    placeholderData: keepPreviousData,
+    placeholderData: (previous, previousQuery) => previousQuery?.queryKey[1] === archived ? previous : undefined,
   });
   const { data: users } = useQuery({ queryKey: ['users', 'project-tasks'], queryFn: usersApi.list, enabled: isManager });
   const loadProjectMutation = useMutation({ mutationFn: async (id: string) => {
@@ -115,8 +118,8 @@ export default function Projects() {
     setTaskDialog(null);
     setProjectDialog(null);
     setExpanded(new Set());
-    setManaging(false);
-  }, [scopeKey]);
+    setManaging(openManagement);
+  }, [scopeKey, openManagement]);
   const scopedProjects = (data?.items || []).filter(inCustomerScope);
   const foundCustomerName = scopedProjects[0]?.customer?.name || (internalView ? 'Intern' : null);
   useEffect(() => {
@@ -217,7 +220,7 @@ export default function Projects() {
             </button>
           </div>}
 
-          {customerView && Boolean(visibleProjects.length) && <dl className="mb-4 flex flex-wrap gap-x-8 gap-y-3 border-y border-graphite-200 py-4" aria-label="Kundens projektstatus i urvalet">
+          {customerView && !archived && Boolean(visibleProjects.length) && <dl className="mb-4 flex flex-wrap gap-x-8 gap-y-3 border-y border-graphite-200 py-4" aria-label="Kundens projektstatus i urvalet">
             {Object.entries(projectStatusLabels).map(([status, label]) => <div key={status}>
               <dt className="text-sm text-graphite-600">{label}</dt>
               <dd className="mt-1 text-lg font-semibold text-graphite-950">{visibleProjects.filter((project) => project.status === status).length}</dd>
@@ -227,7 +230,7 @@ export default function Projects() {
             <label className="relative min-w-0 flex-1">
               <span className="sr-only">Sök projekt</span>
               <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-graphite-400" aria-hidden="true" />
-              <input className="input pl-9" type="search" placeholder="Sök projekt, kund eller plats" value={search} onChange={(event) => setSearch(event.target.value)} />
+              <input className="input pl-9" type="search" placeholder="Sök projekt, kund eller plats" maxLength={100} value={search} onChange={(event) => setParam('q', event.target.value)} />
             </label>
             <button type="button" className="btn-secondary min-w-11 shrink-0 px-3" onClick={() => setFiltersOpen((current) => !current)} aria-expanded={filtersOpen} aria-controls="project-filters" aria-label={activeFilterCount > 0 ? `Filter, ${activeFilterCount} aktiva` : 'Filter'}>
               <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
@@ -240,9 +243,9 @@ export default function Projects() {
               {isManager && <select className="input" aria-label="Visa aktiva eller arkiverade projekt" value={archived ? 'archived' : 'active'} disabled={changeArchive.isPending} onChange={(event) => { clearFilters(); setArchived(event.target.value === 'archived'); }}>
                 <option value="active">Aktiva projekt</option><option value="archived">Arkiverade projekt</option>
               </select>}
-              <select className="input" aria-label="Filtrera på projektstatus" value={projectStatus} onChange={(event) => setProjectStatus(event.target.value)}>
+              {!archived && <select className="input" aria-label="Filtrera på projektstatus" value={projectStatus} onChange={(event) => setProjectStatus(event.target.value)}>
                 <option value="">Alla projektstatusar</option><option value="PLANNED">Planerade</option><option value="ONGOING">Pågående</option><option value="COMPLETED">Avslutade</option>
-              </select>
+              </select>}
               <select className="input" aria-label="Filtrera på uppgiftsstatus" value={taskStatus} onChange={(event) => setTaskStatus(event.target.value)}>
                 <option value="">Alla uppgiftsstatusar</option>{Object.entries(taskStatusLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select>
@@ -320,7 +323,7 @@ export default function Projects() {
                   <IdentityMark name={project.name} identity={project.id} />
                   <span className="min-w-0">
                     <span className="block font-semibold text-graphite-950 [overflow-wrap:anywhere]">{project.name}</span>
-                    <span className="mt-1 block text-sm text-graphite-600">{project.code} · {project.status === 'PLANNED' ? 'Planerad' : project.status === 'COMPLETED' ? 'Avslutad' : 'Pågående'}</span>
+                    <span className="mt-1 block text-sm text-graphite-600">{project.code} · {formatProjectStatus(project)}</span>
                   </span>
                   <ChevronRight className="h-5 w-5 shrink-0 text-graphite-400" aria-hidden="true" />
                 </Link>
@@ -382,7 +385,7 @@ function ProjectControlRow({ detailPath, project, open, isManager, showDone, onT
           <Link to={detailPath} className="flex min-h-11 min-w-0 items-center font-semibold text-graphite-950 hover:text-primary-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600">
             <span className="[overflow-wrap:anywhere]">{project.code} · {project.name}</span>
           </Link>
-          <p className="text-xs leading-5 text-graphite-600 [overflow-wrap:anywhere]">{project.customer?.name || 'Intern'}{project.site ? ` · ${project.site}` : ''} · {project.status === 'PLANNED' ? 'Planerad' : project.status === 'COMPLETED' ? 'Avslutad' : 'Pågående'}{!project.active ? ' · Arkiverad' : ''}</p>
+          <p className="text-xs leading-5 text-graphite-600 [overflow-wrap:anywhere]">{project.customer?.name || 'Intern'}{project.site ? ` · ${project.site}` : ''} · {formatProjectStatus(project)}</p>
           </div>
           <div className="min-w-0 xl:pt-3">
             <p className="mb-1 text-xs font-medium text-graphite-500">Nästa uppgift</p>

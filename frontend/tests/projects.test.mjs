@@ -45,7 +45,7 @@ function renderProjects({ extraProjects = [], tasks = [], failArchive = '', fail
     requests.push({ path, method, body });
     let data;
     if (path.endsWith('/project-control/projects')) {
-      const items = records.filter((p) => p.active === (parsed.searchParams.get('active') !== 'false') && (!parsed.searchParams.get('q') || [p.name, p.customer?.name, p.site].some((value) => value?.toLowerCase().includes(parsed.searchParams.get('q').toLowerCase()))) && (!parsed.searchParams.get('projectStatus') || p.status === parsed.searchParams.get('projectStatus'))).map(controlRow);
+      const items = records.filter((p) => p.active === (parsed.searchParams.get('active') !== 'false') && (!parsed.searchParams.get('q') || [p.code, p.name, p.customer?.name, p.site].some((value) => value?.toLowerCase().includes(parsed.searchParams.get('q').toLowerCase()))) && (!parsed.searchParams.get('projectStatus') || p.status === parsed.searchParams.get('projectStatus'))).map(controlRow);
       data = { items, summary: { active: items.length, overdue: 0, dueToday: 0, upcoming: 0, invoiceDraftCount: 3 } };
     }
     else if (path.endsWith('/users')) data = [{ id: 'admin-1', name: 'Testadmin', role: 'ADMIN', active: true }];
@@ -181,16 +181,50 @@ test('late archive failure cannot restore a previous customer error or selection
 });
 
 test('archive customer and project links preserve archive state through return navigation', async () => {
-  const { view } = renderProjects({ initialPath: '/projects?archived=1', extraProjects: [{ id: 'project-2', name: 'Arkivprojekt', active: false }] });
+  const { view } = renderProjects({ initialPath: '/projects?archived=1', extraProjects: [{ id: 'project-2', name: 'Arkivprojekt', active: false, status: 'PLANNED' }] });
   const customer = await view.findByRole('link', { name: 'Testkund 1 arkiverat projekt' });
   assert.equal(customer.getAttribute('href'), '/projects?customerId=customer-1&archived=1');
   fireEvent.click(customer);
   await view.findByRole('heading', { name: 'Testkund' });
+  assert.equal(view.queryAllByText('Planerade').length, 0);
+  assert.ok(view.getByRole('link', { name: 'Arkivprojekt 0042 · Arkiverad' }));
   assert.equal(view.getByRole('link', { name: /Arkivprojekt/ }).getAttribute('href'), '/projects/project-2?customerId=customer-1&archived=1');
   assert.equal(view.getByRole('link', { name: 'Tillbaka till kunder' }).getAttribute('href'), '/projects?archived=1');
   fireEvent.click(view.getByRole('button', { name: 'Rensa', exact: true }));
   await view.findByRole('link', { name: /Testprojekt/ });
   assert.equal(view.getByTestId('current-path').textContent, '/projects?customerId=customer-1');
+});
+
+test('opening archive management goes straight to restore, without a planned label, status filter or automatic write', async () => {
+  const { view } = renderProjects({ initialPath: '/project-register?archived=1&manage=1&q=0042', extraProjects: [
+    { id: 'project-2', name: 'Vilande arbete', active: false, status: 'PLANNED' },
+    { id: 'project-3', name: 'Annat arbete', code: '0043', active: false },
+  ] });
+  const restore = await view.findByRole('button', { name: /Återställ 0042/ });
+  assert.equal(view.getByRole('searchbox').value, '0042');
+  assert.equal(view.queryAllByRole('button', { name: /Återställ 0043/ }).length, 0);
+  assert.equal(view.queryAllByText(/Planerad/).length, 0);
+  fireEvent.click(view.getByRole('button', { name: /Filter/ }));
+  assert.equal(view.queryAllByRole('combobox', { name: 'Filtrera på projektstatus' }).length, 0);
+  fireEvent.click(restore);
+  assert.ok(view.getByRole('dialog', { name: 'Återställ 1 projekt?' }));
+  assert.equal(requests.some(r => r.method !== 'GET'), false);
+});
+
+test('switching back to active management never shows archived rows while waiting for the server', async () => {
+  const { view } = renderProjects({ initialPath: '/project-register?archived=1&manage=1', extraProjects: [{ id: 'project-2', name: 'Gammalt jobb', active: false }] });
+  await view.findByRole('button', { name: /Återställ 0042/ });
+  const fetchImmediately = globalThis.fetch;
+  let release;
+  globalThis.fetch = (url, options) => url.includes('active=true')
+    ? new Promise(resolve => { release = () => resolve(fetchImmediately(url, options)); })
+    : fetchImmediately(url, options);
+  fireEvent.click(view.getByRole('button', { name: 'Aktiva', exact: true }));
+  await waitFor(() => assert.ok(release));
+  assert.equal(view.queryAllByRole('link', { name: /Gammalt jobb/ }).length, 0);
+  await act(async () => release());
+  await view.findByRole('link', { name: /0042.*Testprojekt/ });
+  assert.equal(requests.some(r => r.method !== 'GET'), false);
 });
 
 test('unknown and conflicting customer selectors never reveal the company project list', async () => {
