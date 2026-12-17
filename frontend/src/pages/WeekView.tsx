@@ -17,7 +17,8 @@ import { useHaptic } from '../hooks/useHaptic';
 import type { TimeEntry } from '../types';
 import { AppShell, Button, ConfirmDialog, Dialog, FormField, StatusBadge } from '../components/ui/design';
 import { QueryError } from '../components/ui/QueryError';
-import { formatHours, parseDateOnlyLocal, toDateInputValue } from '../utils/format';
+import { formatHours, parseDateOnlyLocal, parseSwedishNumber, toDateInputValue } from '../utils/format';
+import { validHourText } from '../utils/timeEntryHours';
 
 function SwipeableEntry({
   entry,
@@ -246,8 +247,8 @@ function WeekContent() {
       .map((entry) => toDateInputValue(entry.date)) || []
   );
   const hasFullWeekVacation = weekDays.slice(0, 5).every((day) => vacationDateKeys.has(format(day, 'yyyy-MM-dd')));
-  const parsedVacationHours = Number(vacationHours);
-  const vacationHoursValid = Number.isFinite(parsedVacationHours) && parsedVacationHours > 0 && parsedVacationHours <= 24;
+  const parsedVacationHours = parseSwedishNumber(vacationHours);
+  const vacationHoursValid = validHourText(vacationHours) && parsedVacationHours > 0 && parsedVacationHours <= 24;
   const vacationTotalHours = vacationHoursValid ? parsedVacationHours * 5 : 0;
   const vacationDisabledReason = isLocked
       ? 'Veckan är godkänd och måste låsas upp först.'
@@ -510,30 +511,29 @@ function WeekContent() {
               isLoading={vacationMutation.isPending}
               className="w-full sm:w-auto"
             >
-              Rapportera {vacationTotalHours.toLocaleString('sv-SE')} h
+              {vacationHoursValid ? `Rapportera ${formatHours(vacationTotalHours)}` : 'Rapportera semester'}
             </Button>
           </div>
         }
       >
-        <FormField label="Timmar per arbetsdag" hint="Samma antal timmar registreras måndag till fredag." controlId="vacation-hours-per-day">
+        <FormField label="Timmar per arbetsdag" controlId="vacation-hours-per-day">
           <input
             id="vacation-hours-per-day"
-            aria-describedby="vacation-hours-per-day-hint"
-            type="number"
+            aria-describedby="vacation-hours-feedback"
+            aria-invalid={!vacationHoursValid}
+            type="text"
             autoFocus
-            min="0.25"
-            max="24"
-            step="0.25"
             inputMode="decimal"
             value={vacationHours}
             onChange={(event) => setVacationHours(event.target.value)}
-            className="input"
+            className="input aria-invalid:border-rose-600"
           />
         </FormField>
-        <p className="mt-4 border-y border-graphite-200 bg-graphite-50 px-3 py-3 text-sm text-graphite-700" aria-live="polite">
+        <p id="vacation-hours-feedback" aria-live="polite"
+          className={vacationHoursValid ? 'mt-4 border-y border-graphite-200 bg-graphite-50 px-3 py-3 text-sm text-graphite-700' : 'mt-2 text-sm text-rose-800'}>
           {vacationHoursValid
-            ? `Fem semesterdagar skapas, totalt ${vacationTotalHours.toLocaleString('sv-SE')} timmar.`
-            : 'Ange mellan 0,25 och 24 timmar per arbetsdag.'}
+            ? `Måndag till fredag blir det totalt ${vacationTotalHours.toLocaleString('sv-SE')} timmar.`
+            : 'Ange 0,01–24 timmar per arbetsdag med högst två decimaler, till exempel 7,25.'}
         </p>
       </Dialog>
     </AppShell>

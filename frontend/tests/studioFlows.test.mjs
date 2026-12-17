@@ -987,6 +987,33 @@ test('vacation names the employee even on an empty week and cannot carry a confi
   assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
 });
 
+test('vacation checks precision before queueing and shows the five-day total for Swedish decimals', async () => {
+  offline.useOfflineStore.setState({ isOnline: false });
+  const { view } = setup(WeekView, { path: '/week?date=2026-10-05', handler: () => ({
+    weekUser: user, entries: [], summary: { totalHours: 0 },
+  }) });
+  fireEvent.click(await view.findByRole('button', { name: 'Rapportera hel vecka' }));
+  const dialog = within(view.getByRole('dialog'));
+  const hours = dialog.getByLabelText('Timmar per arbetsdag');
+  const save = dialog.getByRole('button', { name: 'Rapportera 40 h' });
+  for (const value of ['7.125', '7,125', '7,500', '1e1', '0', '24,01', '']) {
+    fireEvent.change(hours, { target: { value } });
+    assert.equal(save.disabled, true, value);
+    assert.equal(hours.getAttribute('aria-invalid'), 'true');
+    assert.match(document.getElementById(hours.getAttribute('aria-describedby')).textContent, /högst två decimaler/);
+    fireEvent.click(save);
+  }
+  assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+  for (const value of ['0,01', '24', '7.25', '7,25']) {
+    fireEvent.change(hours, { target: { value } });
+    assert.equal(save.disabled, false, value);
+    assert.equal(hours.getAttribute('aria-invalid'), 'false');
+  }
+  fireEvent.click(dialog.getByRole('button', { name: 'Rapportera 36,25 h' }));
+  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+  assert.equal(offline.useOfflineStore.getState().pendingEntries[0].write.payload.hoursPerDay, 7.25);
+});
+
 test('vacation confirmation and saved operation use the same person and week', async () => {
   offline.useOfflineStore.setState({ isOnline: false });
   const { view } = setup(WeekView, { path: '/week?date=2026-10-07&userId=u2', handler: () => ({
