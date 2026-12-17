@@ -62,12 +62,14 @@ export function dispatchTimeWrite(row: PendingEntry): Promise<TimeWriteAck> {
       const retryable = !err.status || err.status >= 500 || [408, 429].includes(err.status);
       const rejectedCopy = row.write?.operation === 'COPY_DAY' && (err.status === 400 || err.status === 409)
         && copyRejections.has(err.code || '');
+      // These errors also run after the server's receipt lookup, including on retries.
+      const rejectedHours = err.status === 400 && (err.code === 'DAY_HOURS_LIMIT' || err.code === 'HOURS_PRECISION');
       const attempts = (row.attempts || 0) + 1;
       useOfflineStore.getState().updateOperation(row.localId, {
         syncError: retryable ? 'Sparandet är inte bekräftat. Appen försöker igen med samma sparnyckel.' : err.message,
         syncErrorCode: err.code || (retryable ? 'SYNC_CONFIRMATION_MISSING' : 'WRITE_REJECTED'),
         retryable, attempts, retryAt: retryable ? Date.now() + Math.min(30000, 2000 * 2 ** Math.min(attempts, 4)) : undefined,
-        mayHaveCommitted: !rejectedCopy && (row.mayHaveCommitted || retryable),
+        mayHaveCommitted: !rejectedCopy && !rejectedHours && (row.mayHaveCommitted || retryable),
       });
       throw error;
     }

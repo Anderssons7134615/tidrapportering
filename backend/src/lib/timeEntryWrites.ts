@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Prisma, type PrismaClient, type TimeEntryWriteRequest } from '@prisma/client';
 import { z } from 'zod';
-import { dateOnlySchema, endOfUtcDay, getWeekEndUtc, getWeekStartUtc, toDateKey } from './dateOnly.js';
+import { dateOnlySchema, endOfUtcDay, getWeekEndUtc, getWeekStartUtc, startOfUtcDay, toDateKey } from './dateOnly.js';
 import { createOfflineTimeEntryPayloadHash } from './offlineSync.js';
 import { enqueueTimeEntryChanged } from './obsidianSync.js';
 import { buildWeekVacationRows } from './weekVacation.js';
@@ -43,6 +43,29 @@ const relations = {
 export class TimeWriteError extends Error {
   constructor(public statusCode: number, public code: string, message: string) { super(message); }
 }
+
+// Check new values after receipt replay so old offline saves can still be acknowledged.
+function assertHourPrecision(hours: number) {
+  if (Number(hours.toFixed(2)) !== hours) {
+    throw new TimeWriteError(400, 'HOURS_PRECISION', 'Ange timmar med högst två decimaler.');
+  }
+}
+
+// This read and the write must share execute's serializable transaction.
+async function assertDayCapacity(tx: Tx, entry: { userId: string; date: Date; hours: number }, excludeId?: string) {
+  const { _sum } = await tx.timeEntry.aggregate({
+    where: {
+      userId: entry.userId,
+      date: { gte: startOfUtcDay(entry.date), lte: endOfUtcDay(entry.date) },
+      ...(excludeId ? { id: { not: excludeId } } : {}),
+    },
+    _sum: { hours: true },
+  });
+  if ((_sum.hours ?? 0) + entry.hours > 24 + 1e-9) {
+    throw new TimeWriteError(400, 'DAY_HOURS_LIMIT', 'Dagen får innehålla högst 24 timmar per person. Kontrollera övriga tidrader.');
+  }
+}
+
 const conflict = () => new TimeWriteError(409, 'REVISION_CONFLICT', 'Tidraden har ändrats. Dina uppgifter finns kvar. Hämta den senaste versionen innan du gör en ny ändring.');
 function requireRevision(revision?: number): asserts revision is number {
   if (!revision) throw new TimeWriteError(428, 'CLIENT_UPDATE_REQUIRED', 'Uppdatera appen och hämta tidraden igen innan du ändrar eller tar bort den.');
@@ -70,6 +93,7 @@ export async function upsertSubmittedWeekLock(tx: Tx, userId: string, weekStartD
   const pending = await tx.timeEntry.findMany({
     where: { userId, date: { gte: weekStartDate, lte: getWeekEndUtc(weekStartDate) }, status: { in: ['DRAFT', 'REJECTED'] } },
     select: { id: true, revision: true, status: true },
+    orderBy: { id: 'asc' },
   });
   for (const entry of pending) {
     const changed = await tx.timeEntry.updateMany({ where: entry,
@@ -122,26 +146,30 @@ export function createTimeEntryWriteService(db: PrismaClient) {
       const existing = await db.timeEntryWriteRequest.findUnique({ where: receiptWhere(actor, key) });
       if (existing) return replay(actor, existing, operation, hash);
     }
-    try {
-      return await db.$transaction(async (tx) => {
-        // First write reserves the identity; it cannot commit unless the entire
-        // operation, audit and outbox succeed. No separately committed PENDING.
-        if (key) await tx.timeEntryWriteRequest.create({ data: {
-          companyId: actor.companyId, actorUserId: actor.id, requestKey: key,
-          operation, payloadHash: hash, resultIds: ids, revision,
-        } });
-        const result = await change(tx);
-        return { ...result, attachments: result.attachments ?? [], id: ids[0], resultIds: ids, revision: revision ?? null,
-          resourceExists: operation !== 'DELETE', outcome: operation === 'UPDATE' ? 'UPDATED' as const : operation === 'DELETE' ? 'DELETED' as const : 'CREATED' as const, replayed: false };
-      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    } catch (error: any) {
-      if (key && ['P2002', 'P2034'].includes(error?.code)) {
-        const existing = await db.timeEntryWriteRequest.findUnique({ where: receiptWhere(actor, key) });
-        if (existing) return replay(actor, existing, operation, hash);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        return await db.$transaction(async (tx) => {
+          // Reserve the identity in the same transaction as the change, audit and outbox.
+          if (key) await tx.timeEntryWriteRequest.create({ data: {
+            companyId: actor.companyId, actorUserId: actor.id, requestKey: key,
+            operation, payloadHash: hash, resultIds: ids, revision,
+          } });
+          const result = await change(tx);
+          return { ...result, attachments: result.attachments ?? [], id: ids[0], resultIds: ids, revision: revision ?? null,
+            resourceExists: operation !== 'DELETE', outcome: operation === 'UPDATE' ? 'UPDATED' as const : operation === 'DELETE' ? 'DELETED' as const : 'CREATED' as const, replayed: false };
+        }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      } catch (error: any) {
+        if (key && ['P2002', 'P2034'].includes(error?.code)) {
+          const existing = await db.timeEntryWriteRequest.findUnique({ where: receiptWhere(actor, key) });
+          if (existing) return replay(actor, existing, operation, hash);
+        }
+        // A rolled-back serialization conflict needs fresh day totals, locks and revisions.
+        if (error?.code === 'P2034') continue;
+        if (error?.code === 'P2025') throw conflict();
+        throw error;
       }
-      if (['P2034', 'P2025'].includes(error?.code)) throw conflict();
-      throw error;
     }
+    throw new TimeWriteError(503, 'TIME_WRITE_BUSY', 'Flera sparar tid samtidigt. Försök igen om en stund.');
   }
 
   async function emit(tx: Tx, actor: Actor, action: string, entry: { id: string; projectId: string | null; date: Date; hours: number; userId: string }, oldProjectId?: string | null) {
@@ -173,6 +201,8 @@ export function createTimeEntryWriteService(db: PrismaClient) {
       return execute(actor, 'CREATE', key, hash, [id], 1, async (tx) => {
         const activity = await validateReferences(tx, actor, data);
         await assertTimeWeekEditable(tx, data.userId, data.date);
+        assertHourPrecision(data.hours);
+        await assertDayCapacity(tx, data);
         const row = await tx.timeEntry.create({ data: {
           ...data, id, billable: input.billable ?? activity.billableDefault, status: 'SUBMITTED', submittedAt: new Date(),
           ...(key ? { offlineActorUserId: actor.id, offlineLocalId: key, offlinePayloadHash: hash } : {}),
@@ -198,6 +228,11 @@ export function createTimeEntryWriteService(db: PrismaClient) {
         await validateReferences(tx, actor, next, current);
         await assertTimeWeekEditable(tx, current.userId, current.date);
         await assertTimeWeekEditable(tx, next.userId, next.date);
+        // A note-only edit must not change or invalidate historical hours.
+        if (next.hours !== current.hours) assertHourPrecision(next.hours);
+        if (next.hours !== current.hours || next.userId !== current.userId || toDateKey(next.date) !== toDateKey(current.date)) {
+          await assertDayCapacity(tx, next, id);
+        }
         const changed = await tx.timeEntry.updateMany({
           where: { id, revision, status: current.status },
           data: { ...patch, userId: next.userId, revision: { increment: 1 }, status: 'SUBMITTED', submittedAt: new Date(), approvedAt: null, approverId: null, rejectNote: null,
@@ -270,6 +305,7 @@ export function createTimeEntryWriteService(db: PrismaClient) {
         if (current.length !== expected.size || current.some(row => expected.get(row.id) !== row.revision)) {
           throw new TimeWriteError(409, 'COPY_TARGET_CHANGED', 'Dagen har ändrats sedan du granskade den. Kontrollera befintlig tid innan du kopierar igen.');
         }
+        for (const row of rows) assertHourPrecision(row.hours);
         const total = [...current, ...rows].reduce((sum, row) => sum + row.hours, 0);
         if (total > 24 + 1e-9) throw new TimeWriteError(400, 'COPY_DAY_LIMIT', 'Dagen kan ha högst 24 timmar efter kopiering.');
 
@@ -298,12 +334,13 @@ export function createTimeEntryWriteService(db: PrismaClient) {
       const rows = buildWeekVacationRows(data.weekStart, data.hoursPerDay);
       const ids = rows.map(() => randomUUID());
       return execute(actor, 'WEEK_VACATION', requestKey, intentHash('WEEK_VACATION', null, undefined, { ...data, userId }), ids, 1, async (tx) => {
+        assertHourPrecision(data.hoursPerDay);
         const user = await tx.user.findFirst({ where: { id: userId, companyId: actor.companyId, active: true }, select: { id: true } });
         const activity = await tx.activity.findFirst({ where: { companyId: actor.companyId, code: 'SEM', category: 'ABSENCE', active: true }, select: { id: true } });
         if (!user) throw new TimeWriteError(400, 'INVALID_REFERENCE', 'Användaren tillhör inte företaget eller är inaktiv');
         if (!activity) throw new TimeWriteError(409, 'INVALID_REFERENCE', 'Aktiviteten Semester (SEM) måste vara aktiv innan hela veckan kan rapporteras');
         await assertTimeWeekEditable(tx, userId, rows[0].date);
-        const existing = await tx.timeEntry.findMany({ where: { userId, date: { gte: rows[0].date, lte: rows[rows.length - 1].date } }, select: { date: true } });
+        const existing = await tx.timeEntry.findMany({ where: { userId, date: { gte: rows[0].date, lte: endOfUtcDay(rows[rows.length - 1].date) } }, select: { date: true } });
         if (existing.length) throw new TimeWriteError(409, 'WEEK_NOT_EMPTY', `Veckan har redan rapporterad vardagstid: ${[...new Set(existing.map((entry) => toDateKey(entry.date)))].join(', ')}. Befintliga rader ändrades inte.`);
         const entries = [];
         for (const [index, row] of rows.entries()) entries.push(await tx.timeEntry.create({ data: { ...row, id: ids[index], userId, activityId: activity.id, billable: false, status: 'SUBMITTED', submittedAt: new Date() }, include: relations }));

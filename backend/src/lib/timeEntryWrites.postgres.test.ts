@@ -2,6 +2,7 @@ import test, { after, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import Fastify from 'fastify';
+import { createOfflineTimeEntryPayloadHash } from './offlineSync.js';
 
 const localUrl = 'postgresql://time_write_test:time_write_test@127.0.0.1:65434/tidapp_time_write_test';
 if (process.env.TIME_WRITE_TEST_DATABASE_URL !== localUrl) throw new Error('Only the disposable time-write fixture on 127.0.0.1:65434 is allowed.');
@@ -132,6 +133,115 @@ test('copy day: manager can copy within a colleague’s account after reviewing 
   assert.equal(await c.rows(), 2);
 });
 
+test('time writes: a day accepts 24 hours exactly and rejects excess time without side effects', async t => {
+  const c = await setup(t);
+  const first = await c.service.create(c.actor, { ...c.input, hours: 12.35 }, randomUUID());
+  const second = await c.service.create(c.actor, { ...c.input, hours: 11.65 }, randomUUID());
+  const over = await c.app.inject({ method: 'POST', url: '/time/operations', payload: {
+    operation: 'CREATE', requestKey: randomUUID(), payload: { ...c.input, date: '2026-10-05', hours: 0.01 },
+  } });
+  assert.equal(over.statusCode, 400);
+  assert.equal(over.json().code, 'DAY_HOURS_LIMIT');
+  await assert.rejects(c.service.update(c.actor, second.id, { hours: 11.66 }, 1, randomUUID()), { code: 'DAY_HOURS_LIMIT' });
+  assert.equal((await db.timeEntry.findUniqueOrThrow({ where: { id: second.id } })).hours, 11.65);
+  assert.equal(await c.rows(), 2);
+  assert.equal(await c.receipts(), 2);
+  assert.equal(await db.auditLog.count({ where: { userId: c.user.id } }), 2);
+  assert.equal(await db.obsidianSyncEvent.count({ where: { companyId: c.company.id } }), 2);
+  await c.service.update(c.actor, first.id, { hours: 12.34 }, 1, randomUUID());
+  await c.service.update(c.actor, second.id, { hours: 11.66 }, 1, randomUUID());
+});
+
+test('time writes: moving an entry checks the destination person and the whole UTC date', async t => {
+  const c = await setup(t);
+  const colleague = await db.user.create({ data: { companyId: c.company.id, name: 'TEST', email: randomUUID() + '@test.invalid', password: 'TEST' } });
+  await db.timeEntry.create({ data: { ...c.input, date: new Date('2026-10-05T23:59:59.999Z'), hours: 23 } });
+  const next = await c.service.create(c.actor, { ...c.input, date: new Date('2026-10-06') }, randomUUID());
+  const other = await c.service.create(c.actor, { ...c.input, userId: colleague.id }, randomUUID());
+  await assert.rejects(c.service.update(c.actor, next.id, { date: c.input.date }, 1, randomUUID()), { code: 'DAY_HOURS_LIMIT' });
+  await assert.rejects(c.service.update(c.actor, other.id, { userId: c.user.id }, 1, randomUUID()), { code: 'DAY_HOURS_LIMIT' });
+  assert.equal((await db.timeEntry.findUniqueOrThrow({ where: { id: other.id } })).userId, colleague.id);
+  assert.equal((await db.timeEntry.findUniqueOrThrow({ where: { id: next.id } })).date.toISOString().slice(0, 10), '2026-10-06');
+  await c.service.update(c.actor, other.id, { userId: c.user.id, hours: 1 }, 1, randomUUID());
+});
+
+test('time writes: two concurrent 8-hour saves both succeed exactly once', async t => {
+  const c = await setup(t);
+  const keys = [randomUUID(), randomUUID()];
+  const save = (key: string) => c.service.create(c.actor, c.input, key);
+  const results = await Promise.all(keys.map(save));
+  assert.notEqual(results[0].id, results[1].id);
+  const replayed = await Promise.all(keys.map(save));
+  assert.deepEqual(replayed.map(row => row.id), results.map(row => row.id));
+  assert.equal(await c.rows(), 2);
+  assert.equal(await c.receipts(), 2);
+});
+
+test('time writes: persistent serialization failures roll back and keep the same key retryable', async t => {
+  const c = await setup(t);
+  const key = randomUUID();
+  let attempts = 0, busy = true;
+  db.$use(async (params, next) => {
+    if (busy && params.model === 'AuditLog' && params.action === 'create' && params.args.data.userId === c.user.id) {
+      attempts++;
+      throw Object.assign(new Error('SYNTHETIC_WRITE_CONFLICT'), { code: 'P2034' });
+    }
+    return next(params);
+  });
+  await assert.rejects(c.service.create(c.actor, c.input, key), { statusCode: 503, code: 'TIME_WRITE_BUSY' });
+  assert.equal(attempts, 3);
+  assert.equal(await c.rows(), 0);
+  assert.equal(await c.receipts(), 0);
+  busy = false;
+  await c.service.create(c.actor, c.input, key);
+  assert.equal(await c.rows(), 1);
+  assert.equal(await c.receipts(), 1);
+});
+
+test('time writes: independent concurrent requests cannot take a person over 24 hours', async t => {
+  const c = await setup(t);
+  const results = await Promise.allSettled([12, 13].map(hours => c.service.create(c.actor, { ...c.input, hours }, randomUUID())));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  const failed = results.find(result => result.status === 'rejected');
+  assert.equal(failed?.reason.code, 'DAY_HOURS_LIMIT');
+  assert.equal(await c.rows(), 1);
+  assert.equal(await c.receipts(), 1);
+});
+
+test('time writes: new hours have at most two decimals for create, update, copy and vacation', async t => {
+  const c = await copyFixture(t);
+  const hours = 1.234;
+  await assert.rejects(c.service.create(c.actor, { ...c.input, hours }, randomUUID()), { code: 'HOURS_PRECISION' });
+  await assert.rejects(c.service.update(c.actor, c.selected[0].id, { hours }, 1, randomUUID()), { code: 'HOURS_PRECISION' });
+  const copy = await c.send({ rows: [c.selected[0], { ...c.selected[1], hours }] });
+  assert.equal(copy.statusCode, 400);
+  assert.equal(copy.json().code, 'HOURS_PRECISION');
+  const weekStart = new Date('2026-10-12');
+  await assert.rejects(c.service.vacation(c.actor, { weekStart, hoursPerDay: hours, requestKey: randomUUID() }), { code: 'HOURS_PRECISION' });
+  assert.equal(await c.receipts(), 2);
+  assert.equal(await c.rows(), 2);
+  await c.service.create(c.actor, { ...c.input, hours: 1.15 }, randomUUID());
+  await db.timeEntry.create({ data: { ...c.input, date: new Date('2026-10-16T13:00:00Z'), hours: 20 } });
+  await assert.rejects(c.service.vacation(c.actor, { weekStart, hoursPerDay: 8, requestKey: randomUUID() }), { code: 'WEEK_NOT_EMPTY' });
+});
+
+test('time writes: historical hours remain editable without rounding, and a past offline save still replays', async t => {
+  const c = await setup(t);
+  const legacy = { ...c.input, hours: 1.234 };
+  const key = randomUUID();
+  const original = await db.timeEntry.create({ data: { ...legacy, offlineLocalId: key, offlineActorUserId: c.actor.id, offlinePayloadHash: createOfflineTimeEntryPayloadHash(legacy) } });
+  await db.timeEntry.create({ data: { ...c.input, hours: 23 } });
+  const replay = await c.service.create(c.actor, legacy, key);
+  assert.equal(replay.id, original.id);
+  assert.equal(replay.outcome, 'REPLAYED');
+  await c.service.update(c.actor, original.id, { note: 'Rättad kommentar', hours: legacy.hours }, original.revision, randomUUID());
+  const current = await db.timeEntry.findUniqueOrThrow({ where: { id: original.id } });
+  assert.equal(current.hours, legacy.hours);
+  assert.equal(current.note, 'Rättad kommentar');
+  assert.equal(await c.rows(), 2);
+  await c.service.update(c.actor, original.id, { hours: 1 }, current.revision, randomUUID());
+});
+
 test('time writes: concurrent duplicate create, mismatched intent, and deletion tombstone', async t => {
   const c = await setup(t); const key = randomUUID();
   const results = await Promise.all([c.service.create(c.actor, c.input, key), c.service.create(c.actor, c.input, key)]);
@@ -216,6 +326,25 @@ test('time writes: approve racing update preserves approved snapshots or returns
     // If the update completed first, approval must capture its new revision.
     assert.equal(current.revision, edit.status === 'fulfilled' ? 3 : 2);
   } else assert.equal(edit.status, 'fulfilled');
+});
+
+test('time writes: approval and rejection racing never split a week or its financial snapshots', async t => {
+  const c = await setup(t);
+  await c.service.vacation(c.actor, { weekStart: c.input.date, hoursPerDay: 8, requestKey: randomUUID() });
+  const lock = await c.lock();
+  const responses = await Promise.all([
+    c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/approve` }),
+    c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/reject`, payload: { comment: 'TEST' } }),
+  ]);
+  assert.equal(responses.filter(response => response.statusCode === 200).length, 1);
+  for (const response of responses) assert.ok([200, 400, 409].includes(response.statusCode), response.body);
+  const expected = responses[0].statusCode === 200 ? 'APPROVED' : 'REJECTED';
+  assert.equal((await c.lock()).status, expected);
+  const entries = await db.timeEntry.findMany({ where: { userId: c.user.id } });
+  assert.equal(entries.length, 5);
+  assert.ok(entries.every(row => row.status === expected && row.revision === 2));
+  assert.ok(entries.every(row => !!row.financialSnapshotCapturedAt === (expected === 'APPROVED')));
+  assert.equal(await db.auditLog.count({ where: { entityId: lock.id, action: { in: ['APPROVE', 'REJECT'] } } }), 1);
 });
 
 test('time writes: same key is isolated by actor/company and foreign references are rejected', async t => {

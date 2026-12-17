@@ -385,14 +385,14 @@ test('time form reads old cached projects during options failure and preserves u
 
 const colleague = { ...user, id: 'u2', name: 'Sara Lind', role: 'EMPLOYEE' };
 
-function setupReportingForOther(getPeople, { online = true, editing = false } = {}) {
+function setupReportingForOther(getPeople, { online = true, editing = false, getDay = () => [] } = {}) {
   const sent = [], days = [];
   offline.useOfflineStore.setState({ isOnline: online, pendingEntries: [] });
   const result = setup(TimeEntry, { path: editing ? '/time-entry?id=e1' : '/time-entry?date=2026-10-06&userId=u2', handler: (url, options) => {
     if (url.pathname === '/api/users') return getPeople();
     if (url.pathname === '/api/projects/options') return [project];
     if (url.pathname === '/api/activities') return [{ ...activity, category: 'INTERNAL', name: 'Internt arbete' }];
-    if (url.pathname === '/api/time-entries') { days.push(url.searchParams.get('userId')); return []; }
+    if (url.pathname === '/api/time-entries') { days.push(url.searchParams.get('userId')); return getDay(); }
     if (url.pathname === '/api/time-entries/e1') return { id: 'e1', userId: 'u2', revision: 1, date: '2026-10-06', hours: 2, activityId: activity.id, status: 'DRAFT' };
     if (url.pathname === '/api/time-entries/operations') {
       const body = JSON.parse(options.body);
@@ -429,6 +429,7 @@ test('time recipient cannot silently become self while loading or after failure,
   await waitFor(() => assert.equal(select.selectedOptions[0].textContent, colleague.name));
   assert.deepEqual(days, [colleague.id]);
   assert.equal(view.getByLabelText('Antal timmar').value, '2');
+  await waitFor(() => assert.equal(save.disabled, false));
   fireEvent.click(save);
   await waitFor(() => assert.equal(sent.length, 1));
   assert.equal(sent[0].payload.userId, colleague.id);
@@ -457,6 +458,128 @@ test('cached names stay paired with the right offline recipient if a directory r
   fireEvent.click(view.getByRole('button', { name: '2 h' }));
   fireEvent.click(view.getByRole('button', { name: 'Spara tidrad' }));
   await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries[0]?.write.payload.userId, colleague.id));
+});
+
+test('a failed daily check keeps the form and can be retried before an online save', async () => {
+  let fail, attempts = 0;
+  const first = new Promise(resolve => { fail = resolve; });
+  const day = { id: 'existing', date: '2026-10-06', userId: colleague.id, hours: 20, activity, project };
+  const { view, sent } = setupReportingForOther(() => [user, colleague], { getDay: () => ++attempts === 1 ? first : [day] });
+  fireEvent.click(await view.findByRole('button', { name: 'Internt arbete' }));
+  const hours = view.getByLabelText('Antal timmar');
+  fireEvent.change(hours, { target: { value: '8' } });
+  const save = view.getByRole('button', { name: 'Spara tidrad' });
+  await waitFor(() => assert.equal(attempts, 1));
+  assert.equal(save.disabled, true);
+  await act(async () => { fail(Response.json({ error: 'Nätfel' }, { status: 503 })); });
+  const retry = await view.findByRole('button', { name: 'Hämta dagens tid igen' });
+  assert.equal(save.disabled, true);
+  fireEvent.submit(save.form);
+  assert.equal(sent.length, 0);
+  fireEvent.click(retry);
+  await view.findByText(/Övriga rader är 20 h/);
+  assert.equal(hours.value, '8');
+  assert.equal(save.disabled, true);
+  fireEvent.change(hours, { target: { value: '4' } });
+  assert.equal(save.disabled, false);
+});
+
+test('an offline day without server data can still be queued for validation on sync', async () => {
+  const { view } = setupReportingForOther(() => [user, colleague], { online: false, getDay: () => Response.error() });
+  fireEvent.click(await view.findByRole('button', { name: 'Internt arbete' }));
+  fireEvent.click(view.getByRole('button', { name: '2 h' }));
+  await view.findByText(/Dagens timmar kontrolleras när du synkar/);
+  fireEvent.click(view.getByRole('button', { name: 'Spara tidrad' }));
+  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries[0]?.hours, 2));
+});
+
+test('new entries show hour errors by the input, count local hours and never queue an invalid save', async () => {
+  const { view, cache } = setupReportingForOther(() => [user, colleague], { online: false });
+  fireEvent.click(await view.findByRole('button', { name: 'Internt arbete' }));
+  const hours = view.getByRole('textbox', { name: 'Antal timmar' });
+  const save = view.getByRole('button', { name: 'Spara tidrad' });
+  await waitFor(() => assert.equal(view.getByLabelText('Anställd').selectedOptions[0].textContent, colleague.name));
+  const day = { id: 'existing', date: '2026-10-06', userId: colleague.id, hours: 15, activity, project };
+  await act(async () => { cache.setQueryData(['timeEntries', 'day', day.date, colleague.id], [day]); });
+  for (const value of ['1,234', '1.234', '1e1', '7,500']) {
+    fireEvent.change(hours, { target: { value } });
+    assert.equal(hours.getAttribute('aria-invalid'), 'true');
+    assert.match(document.getElementById(hours.getAttribute('aria-describedby')).textContent, /högst två decimaler/);
+    assert.equal(save.disabled, true);
+    fireEvent.submit(save.form);
+  }
+  assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+  fireEvent.change(hours, { target: { value: '9,01' } });
+  await view.findByText(/Övriga rader är 15 h/);
+  assert.equal(save.disabled, true);
+  fireEvent.change(hours, { target: { value: '9' } });
+  assert.equal(save.disabled, false);
+  await act(async () => { writes.enqueueTimeWrite({ operation: 'CREATE', payload: { ...day, hours: 1.75, activityId: activity.id, billable: false } }); });
+  await view.findByText(/Övriga rader är 16,75 h/);
+  assert.equal(save.disabled, true);
+  fireEvent.change(hours, { target: { value: '6,75' } });
+  fireEvent.click(view.getByRole('button', { name: '+0,5' }));
+  assert.equal(hours.value, '7,25');
+  assert.equal(save.disabled, false);
+  fireEvent.click(save);
+  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 2));
+  assert.equal(offline.useOfflineStore.getState().pendingEntries[1].write.payload.hours, 7.25);
+});
+
+test('an edit excludes its own row, checks a changed day and keeps historical hours on a note edit', async () => {
+  const old = { id: 'e1', revision: 1, userId: user.id, date: '2026-10-05', projectId: project.id, activityId: activity.id, hours: 1.234, billable: true, status: 'SUBMITTED' };
+  const { view } = setup(TimeEntry, { path: '/time-entry?id=e1', handler: url => {
+    if (url.pathname === '/api/projects/options') return [project];
+    if (url.pathname === '/api/activities') return [activity];
+    if (url.pathname === '/api/users') return [user];
+    if (url.pathname === '/api/time-entries/e1') return old;
+    if (url.pathname === '/api/time-entries') {
+      const date = url.searchParams.get('from');
+      return date === old.date ? [old, { ...old, id: 'other', hours: 23 }] : [{ ...old, id: 'target', date, hours: 24 }];
+    }
+  } });
+  const hours = await view.findByRole('textbox', { name: 'Antal timmar' });
+  const save = view.getByRole('button', { name: 'Uppdatera tidrad' });
+  await waitFor(() => assert.equal(hours.value, '1,234'));
+  assert.equal(save.disabled, false);
+  fireEvent.change(hours, { target: { value: '1,01' } });
+  await view.findByText(/Övriga rader är 23 h/);
+  assert.equal(save.disabled, true);
+  fireEvent.change(hours, { target: { value: '1' } });
+  assert.equal(save.disabled, false);
+  fireEvent.change(view.getByLabelText('Datum'), { target: { value: '2026-10-06' } });
+  await view.findByText(/Övriga rader är 24 h/);
+  assert.equal(save.disabled, true);
+});
+
+test('a late day-limit rejection refreshes the day and lets the user correct the same draft', async () => {
+  offline.useOfflineStore.setState({ isOnline: true });
+  let posted = 0;
+  const { view } = setup(TimeEntry, { path: '/time-entry?date=2026-10-06', handler: url => {
+    if (url.pathname === '/api/users') return [user];
+    if (url.pathname === '/api/projects/options') return [project];
+    if (url.pathname === '/api/activities') return [{ ...activity, category: 'INTERNAL', name: 'Internt arbete' }];
+    if (url.pathname === '/api/time-entries') return posted ? [{ id: 'outside', userId: 'u1', date: '2026-10-06', hours: 20, activity, project }] : [];
+    if (url.pathname === '/api/time-entries/operations') {
+      posted++;
+      if (posted === 1) throw new Error('Tillfälligt nätfel');
+      return Response.json({ code: 'DAY_HOURS_LIMIT', error: 'Högst 24 timmar.' }, { status: 400 });
+    }
+  } });
+  fireEvent.click(await view.findByRole('button', { name: 'Internt arbete' }));
+  fireEvent.click(view.getByRole('button', { name: '7,5 h' }));
+  fireEvent.click(view.getByRole('button', { name: 'Spara tidrad' }));
+  const retry = await view.findByRole('button', { name: 'Kontrollera sparandet' });
+  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries[0].mayHaveCommitted, true));
+  fireEvent.click(retry);
+  const recover = await view.findByRole('button', { name: 'Behåll mina uppgifter och hämta senaste version' });
+  assert.equal(offline.useOfflineStore.getState().pendingEntries[0].mayHaveCommitted, false);
+  fireEvent.click(recover);
+  await view.findByText(/Övriga rader är 20 h/);
+  assert.equal(view.getByLabelText('Antal timmar').value, '7,5');
+  fireEvent.click(view.getByRole('button', { name: '4 h' }));
+  assert.equal(view.getByRole('button', { name: 'Spara tidrad' }).disabled, false);
+  assert.equal(posted, 2);
 });
 
 test('a missing name also blocks edits, including after a directory refresh', async () => {
@@ -559,6 +682,7 @@ test('rejected edit keeps the draft across refetch and adopts a new revision onl
     if (url.pathname === '/api/projects/options') return [project];
     if (url.pathname === '/api/activities') return [activity];
     if (url.pathname === '/api/users') return [user];
+    if (url.pathname === '/api/time-entries') return [row];
     if (url.pathname === '/api/time-entries/e1') return { ...row, revision, hours: revision === 1 ? 8 : 6 };
     if (url.pathname === '/api/time-entries/operations') { posts++; const body = JSON.parse(options.body); assert.equal(body.revision, 1); assert.equal(body.payload.hours, 7.25); return Response.json({ code: 'REVISION_CONFLICT', error: 'Tidraden har ändrats' }, { status: 409 }); }
   } });
@@ -600,6 +724,7 @@ test('an approved-week conflict keeps the persisted draft when recovery cannot u
     if (url.pathname === '/api/projects/options') return [project];
     if (url.pathname === '/api/activities') return [activity];
     if (url.pathname === '/api/users') return [user];
+    if (url.pathname === '/api/time-entries') return [row];
     if (url.pathname === '/api/time-entries/e1') return { ...row, status, revision: status === 'APPROVED' ? 2 : 1 };
     if (url.pathname === '/api/time-entries/operations') { status = 'APPROVED'; return Response.json({ code: 'WEEK_APPROVED', error: 'Veckan är godkänd' }, { status: 409 }); }
   } });

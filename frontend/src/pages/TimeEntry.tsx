@@ -16,6 +16,7 @@ import { QueryError } from '../components/ui/QueryError';
 import { ProjectPicker } from '../components/ProjectPicker';
 import { CopyDayDialog } from '../components/CopyDayDialog';
 import { timeReturnPath, todayInStockholm, validDateKey } from '../utils/timeLinks';
+import { otherDayHours, validHourText } from '../utils/timeEntryHours';
 import { formatHours, getDisabledReason, parseDateOnlyLocal, parseSwedishNumber, toDateInputValue } from '../utils/format';
 import { referenceQueryCache } from '../utils/referenceQuery';
 import type { Activity, ProjectOption, User } from '../types';
@@ -187,14 +188,16 @@ function TimeEntryForm() {
     queryFn: () => timeEntriesApi.get(entryId || ''),
     enabled: isEditMode,
   });
-  const { data: dailyEntries } = useQuery({
+  const canLoadDay = (!isEditMode || !!baseRevision) && validDateKey(date) && (!canReportForOthers || Boolean(effectiveListUserId));
+  const { data: dailyEntries, isError: dayFailed, isFetching: fetchingDay, refetch: refetchDay } = useQuery({
     queryKey: ['timeEntries', 'day', date, effectiveListUserId],
     queryFn: () => timeEntriesApi.list({
       from: date,
       to: date,
       userId: effectiveListUserId,
     }),
-    enabled: !isEditMode && validDateKey(date) && (!canReportForOthers || Boolean(effectiveListUserId)),
+    enabled: canLoadDay,
+    staleTime: 0,
   });
 
   useEffect(() => {
@@ -290,6 +293,20 @@ function TimeEntryForm() {
   };
 
   const hoursNumber = parseSwedishNumber(hours);
+  const validHourFormat = validHourText(hours);
+  const unchangedHours = !!existingEntry && hours.trim().replace(',', '.') === String(existingEntry.hours);
+  const unchangedDay = unchangedHours && existingEntry.userId === recipient?.id && toDateInputValue(existingEntry.date) === date;
+  const needsDayCheck = canLoadDay && !pending && !unchangedDay;
+  const dayUnavailable = needsDayCheck && isOnline && (dayFailed || !dailyEntries);
+  const otherHours = recipient && validDateKey(date)
+    ? otherDayHours(dailyEntries || [], pendingEntries.filter(row => ownsOperation(row) && row !== pending), recipient.id, date, entryId)
+    : 0;
+  const hoursError = !hours || pending ? null
+    : !Number.isFinite(hoursNumber) || hoursNumber <= 0 ? 'Ange antal timmar större än 0.'
+    : !unchangedHours && !validHourFormat ? 'Ange timmar med högst två decimaler, till exempel 7,25.'
+    : hoursNumber > 24 ? 'En tidrad kan högst vara 24 timmar.'
+    : !unchangedDay && otherHours + hoursNumber > 24 + 1e-9
+      ? `Övriga rader är ${formatHours(otherHours)}. Dagen får innehålla högst 24 timmar per person.` : null;
   const selectedActivity = activities?.find((item) => item.id === activityId);
   const projectRequired = !selectedActivity || !['ABSENCE', 'INTERNAL'].includes(selectedActivity.category);
   const disabledReason = getDisabledReason([
@@ -297,8 +314,9 @@ function TimeEntryForm() {
     [!validDateKey(date), 'Ange ett giltigt datum'],
     [!activityId, 'Välj aktivitet'],
     [projectRequired && !projectId, 'Välj projekt'],
-    [!hours || !Number.isFinite(hoursNumber) || hoursNumber <= 0, 'Ange antal timmar större än 0'],
-    [hoursNumber > 24, 'En tidrad kan högst vara 24 timmar'],
+    [!hours, 'Ange antal timmar större än 0'],
+    [!!hoursError, 'Kontrollera antalet timmar.'],
+    [dayUnavailable, dayFailed ? 'Hämta dagens tid igen innan du sparar.' : 'Kontrollerar dagens timmar…'],
   ]);
   const isSaving = saveMutation.isPending;
   const canEditEntry = existingEntry?.status !== 'APPROVED';
@@ -311,7 +329,8 @@ function TimeEntryForm() {
 
   const adjustHours = (delta: number) => {
     const current = Number.isFinite(hoursNumber) ? hoursNumber : 0;
-    setHours(String(Math.max(current + delta, 0)).replace('.', ','));
+    const next = validHourFormat ? (Math.round(current * 100) + delta * 100) / 100 : current + delta;
+    setHours(String(Math.max(next, 0)).replace('.', ','));
   };
 
   const copyUser = reportingForOther && !recipient?.active ? null : recipient;
@@ -396,6 +415,9 @@ function TimeEntryForm() {
                 setBaseRevision(result.data.revision);
                 hydratedId.current = result.data.id;
               }
+              if (pending.syncErrorCode === 'DAY_HOURS_LIMIT') {
+                void queryClient.invalidateQueries({ queryKey: ['timeEntries', 'day', date] });
+              }
               abandonedAttempts.current.add(pending.localId);
               activeWrite.current = null;
               setOperationKey(null); removePendingEntries([pending.localId]);
@@ -442,6 +464,11 @@ function TimeEntryForm() {
                   {copyBlocked && !missingRecipient && <p className="w-full text-xs text-graphite-600">{copyBlocked}</p>}
                 </div>}
                 {isEditMode && <p className="mt-1 text-xs font-medium text-graphite-500">{selectedDateLabel}</p>}
+                {dayUnavailable && dayFailed && <div className="flex flex-wrap items-center gap-x-3 text-sm">
+                  <p role="alert" className="text-rose-800">Dagens timmar kunde inte kontrolleras.</p>
+                  <button type="button" className="text-link min-h-11" disabled={fetchingDay} onClick={() => void refetchDay()}>Hämta dagens tid igen</button>
+                </div>}
+                {needsDayCheck && !isOnline && <p className="text-xs text-amber-800">Dagens timmar kontrolleras när du synkar.</p>}
               </FormField>
               <div>
                 <FormField label="Projekt" controlId="time-entry-project">
@@ -511,16 +538,19 @@ function TimeEntryForm() {
 
             <FormField label="Antal timmar" group>
               <div className="grid grid-cols-[1fr_auto_auto] gap-2 sm:gap-3">
-                <input aria-label="Antal timmar" className="input min-h-[48px] text-lg font-semibold sm:text-xl" inputMode="decimal" value={hours} onChange={(event) => setHours(event.target.value)} placeholder="Timmar" />
+                <input aria-label="Antal timmar" aria-invalid={!!hoursError} aria-describedby={hoursError ? 'hours-error' : undefined}
+                  className="input min-h-[48px] text-lg font-semibold sm:text-xl aria-invalid:border-rose-600" inputMode="decimal" value={hours}
+                  onChange={(event) => setHours(event.target.value)} placeholder="Timmar" />
                 <button type="button" className="btn-secondary shrink-0 px-3" onClick={() => adjustHours(-0.5)}>-0,5</button>
                 <button type="button" className="btn-secondary shrink-0 px-3" onClick={() => adjustHours(0.5)}>+0,5</button>
               </div>
+              {hoursError && <p id="hours-error" role="alert" className="mt-2 text-sm text-rose-800">{hoursError}</p>}
               <div className="mt-2 grid grid-cols-4 gap-2">
                 {[2, 4, 7.5, 8].map((preset) => (
                   <button key={preset} type="button" onClick={() => setHours(String(preset).replace('.', ','))}
-                    aria-pressed={hoursNumber === preset}
+                    aria-pressed={validHourFormat && hoursNumber === preset}
                     className="choice-tile hour-preset py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600">
-                    {hoursNumber === preset && <Check size={15} aria-hidden="true" />}
+                    {validHourFormat && hoursNumber === preset && <Check size={15} aria-hidden="true" />}
                     {String(preset).replace('.', ',')} h
                   </button>
                 ))}

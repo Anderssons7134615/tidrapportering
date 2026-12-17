@@ -13,6 +13,7 @@ import type { Activity, ProjectOption, TimeEntry } from '../types';
 import type { CopyDayPayload } from '../types/timeWrite';
 import { formatHours, parseDateOnlyLocal, parseSwedishNumber, toDateInputValue } from '../utils/format';
 import { validDateKey } from '../utils/timeLinks';
+import { validHourText } from '../utils/timeEntryHours';
 
 type Props = {
   userId: string; userName: string; date: string; projectId: string;
@@ -84,7 +85,7 @@ export function CopyDayDialog({ userId, userName, date, projectId, projects, act
       hours: String(row.hours).replace('.', ','),
     };
     const hours = parseSwedishNumber(edit.hours);
-    const valid = /^(?:\d+(?:[,.]\d{1,2})?|[,.]\d{1,2})$/.test(edit.hours.trim()) && hours > 0 && hours <= 24;
+    const valid = validHourText(edit.hours) && hours > 0 && hours <= 24;
     return { row, edit, hours, valid };
   });
   const selected = choices.filter(item => item.edit.checked);

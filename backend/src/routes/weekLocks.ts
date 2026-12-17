@@ -27,6 +27,8 @@ const getMissingRequiredWeekdays = (weekStartDate: Date, entries: Array<{ date: 
   return getRequiredWeekdayKeys(weekStartDate).filter((key) => (hoursByDate.get(key) || 0) <= 0);
 };
 
+// Match time entry writes: update entries in a stable order before changing the week lock.
+// Both changes roll back together if the expected revision or week status has changed.
 async function changeEntry(tx: Prisma.TransactionClient, entry: { id: string; revision: number; status: string }, data: Prisma.TimeEntryUncheckedUpdateManyInput) {
   const result = await tx.timeEntry.updateMany({ where: { id: entry.id, revision: entry.revision, status: entry.status }, data: { ...data, revision: { increment: 1 } } });
   if (result.count !== 1) throw Object.assign(new Error('Tidraden ändrades under granskningen. Hämta veckan igen.'), { statusCode: 409 });
@@ -146,7 +148,11 @@ const weekLockRoutes: FastifyPluginAsync = async (fastify) => {
         const existing = await tx.weekLock.findUnique({ where: { userId_weekStartDate: { userId: request.user.id, weekStartDate } } });
         if (existing?.status === 'APPROVED') throw Object.assign(new Error('Veckan är redan godkänd'), { statusCode: 409 });
         if (existing?.status === 'SUBMITTED') throw Object.assign(new Error('Veckan är redan inskickad'), { statusCode: 409 });
-        const entries = await tx.timeEntry.findMany({ where: { userId: request.user.id, date: { gte: weekStartDate, lte: weekEnd } }, select: { id: true, revision: true, status: true } });
+        const entries = await tx.timeEntry.findMany({
+          where: { userId: request.user.id, date: { gte: weekStartDate, lte: weekEnd } },
+          select: { id: true, revision: true, status: true },
+          orderBy: { id: 'asc' },
+        });
         if (!entries.length) throw Object.assign(new Error('Inga tidrader finns för veckan'), { statusCode: 400 });
         if (entries.some(entry => entry.status === 'APPROVED')) throw Object.assign(new Error('Godkända tidrader måste låsas upp före ändring'), { statusCode: 409 });
         for (const entry of entries.filter(entry => ['DRAFT', 'REJECTED'].includes(entry.status))) await changeEntry(tx, entry, {
@@ -236,6 +242,7 @@ const weekLockRoutes: FastifyPluginAsync = async (fastify) => {
             activity: { select: { rateOverride: true } },
             project: { select: { defaultRate: true, customer: { select: { defaultRate: true } } } },
           },
+          orderBy: { id: 'asc' },
         });
         const missingRequiredWeekdays = getMissingRequiredWeekdays(weekLock.weekStartDate, entries);
         if (entries.length === 0) throw Object.assign(new Error('Inga tidrader finns för veckan'), { statusCode: 400 });
@@ -250,6 +257,12 @@ const weekLockRoutes: FastifyPluginAsync = async (fastify) => {
           throw Object.assign(new Error('Alla tidrader måste vara inskickade före attest'), { statusCode: 409 });
         }
 
+        const approvedAt = new Date();
+        for (const entry of entries) await changeEntry(tx, entry, {
+          status: 'APPROVED', approvedAt, approverId: request.user.id,
+          ...captureFinancialSnapshot(entry, approvedAt),
+        });
+
         const transition = await tx.weekLock.updateMany({
           where: { id, status: 'SUBMITTED' },
           data: {
@@ -261,12 +274,6 @@ const weekLockRoutes: FastifyPluginAsync = async (fastify) => {
         if (transition.count !== 1) {
           throw Object.assign(new Error('Veckan har redan ändrats av någon annan'), { statusCode: 409 });
         }
-
-        const approvedAt = new Date();
-        for (const entry of entries) await changeEntry(tx, entry, {
-          status: 'APPROVED', approvedAt, approverId: request.user.id,
-          ...captureFinancialSnapshot(entry, approvedAt),
-        });
 
         await tx.auditLog.create({
           data: {
@@ -327,10 +334,15 @@ const weekLockRoutes: FastifyPluginAsync = async (fastify) => {
         const entries = await tx.timeEntry.findMany({
           where: { userId: weekLock.userId, date: { gte: weekLock.weekStartDate, lte: weekEnd } },
           select: { id: true, revision: true, status: true },
+          orderBy: { id: 'asc' },
         });
         if (!entries.length || entries.some(entry => entry.status !== 'SUBMITTED')) {
           throw Object.assign(new Error('Veckans tidrader är inte i ett attesterbart läge'), { statusCode: 409 });
         }
+
+        for (const entry of entries) await changeEntry(tx, entry, {
+          status: 'REJECTED', rejectNote: body.comment,
+        });
 
         const transition = await tx.weekLock.updateMany({
           where: { id, status: 'SUBMITTED' },
@@ -344,10 +356,6 @@ const weekLockRoutes: FastifyPluginAsync = async (fastify) => {
         if (transition.count !== 1) {
           throw Object.assign(new Error('Veckan har redan ändrats av någon annan'), { statusCode: 409 });
         }
-
-        for (const entry of entries) await changeEntry(tx, entry, {
-          status: 'REJECTED', rejectNote: body.comment,
-        });
 
         await tx.auditLog.create({
           data: {
@@ -396,18 +404,19 @@ const weekLockRoutes: FastifyPluginAsync = async (fastify) => {
 
     try {
       await prisma.$transaction(async (tx) => {
-        const transition = await tx.weekLock.updateMany({ where: { id, status: weekLock.status }, data: {
-          status: 'DRAFT', comment: null, reviewedAt: null, reviewerId: null,
-        } });
-        if (transition.count !== 1) throw Object.assign(new Error('Veckan har redan ändrats av någon annan'), { statusCode: 409 });
         const entries = await tx.timeEntry.findMany({
           where: { userId: weekLock.userId, date: { gte: weekLock.weekStartDate, lte: weekEnd } },
           select: { id: true, revision: true, status: true },
+          orderBy: { id: 'asc' },
         });
         for (const entry of entries) await changeEntry(tx, entry, {
           status: 'DRAFT', submittedAt: null, approvedAt: null, approverId: null, rejectNote: null,
           approvedHourlyCostSnapshot: null, approvedBillingRateSnapshot: null, financialSnapshotCapturedAt: null,
         });
+        const transition = await tx.weekLock.updateMany({ where: { id, status: weekLock.status }, data: {
+          status: 'DRAFT', comment: null, reviewedAt: null, reviewerId: null,
+        } });
+        if (transition.count !== 1) throw Object.assign(new Error('Veckan har redan ändrats av någon annan'), { statusCode: 409 });
         await tx.auditLog.create({ data: { userId: request.user.id, action: 'UNLOCK', entityType: 'WeekLock', entityId: id, oldValue: JSON.stringify({ status: weekLock.status }) } });
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     } catch (error: any) {
