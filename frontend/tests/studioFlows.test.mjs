@@ -62,7 +62,7 @@ function setup(Component, { path = '/team-week?date=2026-10-05', routePath = '*'
 }
 function team(week = '2026-10-05') {
   const days = [8, 7.25, 8, 8, 8, 2, 0].map((hours, index) => { const date = new Date(`${week}T12:00:00`); date.setDate(date.getDate() + index); return { date: date.toISOString().slice(0, 10), dayName: ['Mån', 'Tis', 'Ons', 'Tor', 'Fre', 'Lör', 'Sön'][index], hours, expected: index < 5, status: hours ? 'REPORTED' : 'OFF', warnings: [] }; });
-  return { weekStart: week, totals: { totalHours: 41.25 }, users: [{ userId: 'u1', userName: user.name, status: 'SUBMITTED', attentionStatus: 'PENDING', needsAction: false, totalHours: 41.25, days, missingDays: [], deviations: [], projects: [{ projectId: 'p1', projectName: project.name, projectCode: project.code, hours: 41.25 }], entries: days.filter(day => day.hours).map((day, i) => ({ id: `e${i}`, date: day.date, hours: day.hours, project, activity })) }] };
+  return { weekStart: week, totals: { totalHours: 41.25 }, users: [{ userId: 'u1', userName: user.name, status: 'SUBMITTED', attentionStatus: 'PENDING', needsAction: false, totalHours: 41.25, days, missingDays: [], deviations: [], projects: [{ projectId: 'p1', projectName: project.name, projectCode: project.code, hours: 41.25 }], entries: days.filter(day => day.hours).map((day, i) => ({ id: `e${i}`, revision: 1, date: day.date, hours: day.hours, project, activity })) }] };
 }
 
 test('quarter hours remain exact in shared labels', () => {
@@ -179,6 +179,41 @@ test('time changes invalidate cached payroll, review details and every week; fai
     projectKeys.forEach(key => assert.equal(cache.getQueryState(key).isInvalidated, projectDataChanged, JSON.stringify(key)));
     assert.equal(cache.getQueryState(['users']).isInvalidated, false);
   }
+});
+
+test('team filters and counts overlap while each person only appears once per list', async () => {
+  const summary = team();
+  const base = summary.users[0];
+  const missing = { date: '2026-10-06', type: 'Saknar tid' };
+  const high = { date: '2026-10-05', type: 'Mer än 10 h' };
+  summary.users = [
+    { ...base, userName: 'Ada', attentionStatus: 'DEVIATION', deviations: [high] },
+    { ...base, userId: 'u2', userName: 'Bo', attentionStatus: 'MISSING', missingDays: [missing.date], deviations: [missing, high], hasDeviation: true },
+    { ...base, userId: 'u3', userName: 'Cia', status: 'REJECTED', attentionStatus: 'REJECTED' },
+    { ...base, userId: 'u4', userName: 'Dan', status: 'APPROVED', attentionStatus: 'APPROVED', deviations: [high] },
+    { ...base, userId: 'u5', userName: 'Eva', attentionStatus: 'MISSING', missingDays: [missing.date], deviations: [missing] },
+  ];
+  summary.totals.pendingUsers = 0;
+  const { view } = setup(Team, { handler: url => url.pathname.includes('/week-summary/') ? summary : { entries: [] } });
+  await view.findByRole('button', { name: 'Visa vecka för Ada' });
+  const check = (filter, names) => {
+    const tab = view.getByRole('button', { name: filter });
+    fireEvent.click(tab);
+    assert.ok(tab.textContent.includes(String(names.length)));
+    assert.deepEqual(view.getAllByRole('button', { name: /^Visa vecka för/ }).map(button => button.getAttribute('aria-label').replace('Visa vecka för ', '')).sort(), names);
+  };
+  check('Behöver åtgärd', ['Ada', 'Bo', 'Cia', 'Eva']);
+  check('Väntar attest', ['Ada', 'Bo', 'Eva']);
+  check('Ej rapporterat', ['Bo', 'Eva']);
+  check('Avvikelser', ['Ada', 'Bo', 'Cia']);
+  check('Alla', ['Ada', 'Bo', 'Cia', 'Dan', 'Eva']);
+  fireEvent.change(view.getByRole('textbox', { name: /Sök medarbetare/ }), { target: { value: 'Bo' } });
+  check('Väntar attest', ['Bo']);
+  fireEvent.click(view.getByRole('button', { name: 'Visa vecka för Bo' }));
+  const warnings = view.getByText(/Saknar tid 2026-10-06/);
+  assert.equal(warnings.textContent.match(/Saknar tid/g).length, 1);
+  assert.match(warnings.textContent, /Mer än 10 h/);
+  assert.equal(view.getByRole('link', { name: 'Attestera' }).getAttribute('href'), '/approval?date=2026-10-05&userId=u2');
 });
 
 test('team day selection keeps full totals, quarter hours and hidden weekend visible', async () => {
@@ -598,13 +633,123 @@ test('a missing name also blocks edits, including after a directory refresh', as
   assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
 });
 
+test('approval opens only a matching submitted person and week and distinguishes sync from self approval', async () => {
+  const pending = { localId: 'offline', ownerUserId: user.id, ownerCompanyId: user.companyId };
+  offline.useOfflineStore.setState({ pendingEntries: [pending] });
+  const lock = { id: 'w1', userId: 'u2', user: colleague, status: 'SUBMITTED', weekStartDate: '2026-10-05', totalHours: 8, isCompleteForApproval: true };
+  const requests = [];
+  const row = { ...approvedTime, userId: 'u2', revision: 1, date: lock.weekStartDate, activityId: 'sem', projectId: null, activity: { id: 'sem', category: 'ABSENCE', name: 'Semester' }, hours: 8 };
+  const { view, router } = setup(Approval, { path: '/approval?date=2026-10-05&userId=u2', actor: { ...user, role: 'SUPERVISOR' }, handler: (url, options) => {
+    if (url.pathname === '/api/week-locks') return [
+      { ...lock, id: 'w2', weekStartDate: '2026-10-12' }, lock,
+      { ...lock, id: 'mine', userId: user.id, user },
+    ];
+    requests.push([url.pathname, url.searchParams.get('userId'), options.method || 'GET']);
+    return { entries: [row], summary: { totalHours: 8 } };
+  } });
+  await view.findAllByText('Semester', { exact: false });
+  assert.deepEqual(requests, [['/api/time-entries/week/2026-10-05', 'u2', 'GET']]);
+  assert.equal(view.getAllByRole('button', { name: 'Synka först' }).length, 3);
+  assert.ok(view.getAllByRole('button', { name: 'Synka först' }).every(button => button.disabled));
+  assert.ok(view.getAllByRole('button', { name: 'Neka eller skicka tillbaka' }).every(button => button.disabled));
+  assert.equal(view.queryByText('Saknar projekt'), null);
+  assert.equal(view.queryByText('Intern tid'), null);
+  assert.equal(view.queryByText('Egen vecka'), null);
+  assert.equal(view.queryByText(/Endast admin kan/), null);
+  const ids = [...document.querySelectorAll('[id]')].map(element => element.id);
+  assert.equal(new Set(ids).size, ids.length);
+  const edit = new URL(view.getAllByRole('link', { name: 'Ändra' })[0].href);
+  assert.equal(edit.searchParams.get('return'), '/approval?date=2026-10-05&userId=u2');
+  await act(async () => { offline.useOfflineStore.setState({ pendingEntries: [{ ...pending, ownerCompanyId: 'other' }] }); });
+  fireEvent.click(await view.findByRole('button', { name: 'Godkänn' }));
+  assert.ok(view.getByRole('dialog', { name: 'Godkänn vecka' }));
+  await act(async () => { offline.useOfflineStore.setState({ pendingEntries: [pending] }); });
+  await waitFor(() => assert.equal(view.queryAllByRole('dialog').length, 0));
+  assert.equal(requests.length, 1);
+  await act(async () => { offline.useOfflineStore.setState({ pendingEntries: [] }); });
+  fireEvent.click(view.getByRole('button', { name: user.name }));
+  assert.ok((await view.findAllByRole('button', { name: 'Egen vecka' })).every(button => button.disabled));
+  await act(async () => { await router.navigate('/approval?date=2026-10-05&userId=unknown'); });
+  await view.findByText(/Den valda veckan finns inte bland/);
+  assert.ok(requests.every(request => request[1] !== 'unknown' && request[2] === 'GET'));
+});
+
+test('empty approval details cannot be confirmed even when the list says complete', async () => {
+  const lock = { id: 'w1', userId: 'u2', user: colleague, status: 'SUBMITTED', weekStartDate: '2026-10-05', totalHours: 8, isCompleteForApproval: true };
+  const { view } = setup(Approval, { path: '/approval', handler: url => url.pathname === '/api/week-locks' ? [lock] : { entries: [] } });
+  fireEvent.click(await view.findByRole('button', { name: colleague.name }));
+  await view.findAllByText('Inga tidrader för veckan');
+  const blocked = view.getAllByRole('button', { name: 'Inga tidrader' });
+  assert.equal(blocked.length, 3);
+  assert.ok(blocked.every(button => button.disabled));
+});
+
+test('a changed week requires a fresh list and details before approval', async () => {
+  const lock = { id: 'w1', userId: 'u2', user: colleague, status: 'SUBMITTED', weekStartDate: '2026-10-05', entryCount: 1, totalHours: 8, isCompleteForApproval: true };
+  let actual = 7.25, loads = 0;
+  const { view } = setup(Approval, { path: '/approval?date=2026-10-05&userId=u2', handler: url => {
+    if (url.pathname === '/api/week-locks') { loads++; return [lock]; }
+    return { weekLock: lock, entries: [{ ...team().users[0].entries[0], hours: actual }], summary: { totalHours: actual } };
+  } });
+  const region = within(await view.findByRole('region', { name: 'Veckor som väntar på attest' }));
+  await region.findByRole('alert');
+  assert.equal(region.getByRole('button', { name: 'Läs in igen' }).disabled, true);
+  assert.equal(view.queryByRole('button', { name: 'Godkänn vecka' }), null);
+  actual = 8;
+  fireEvent.click(region.getByRole('button', { name: 'Försök igen' }));
+  await waitFor(() => assert.equal(region.getByRole('button', { name: 'Godkänn' }).disabled, false));
+  assert.equal(loads, 2);
+  assert.equal(region.getAllByText('Saknas').length, 4, 'only weekdays without time are marked as missing');
+});
+
+test('a changed revision closes confirmation and rejection requires the actual reviewed rows without pending time', async () => {
+  const lock = { id: 'w1', userId: 'u2', user: colleague, status: 'SUBMITTED', weekStartDate: '2026-10-05', totalHours: 8, isCompleteForApproval: true };
+  let version = 1;
+  const decisions = [];
+  const row = () => ({ ...team().users[0].entries[0], userId: 'u2', revision: version, note: 'Kommentar ' + version });
+  const { view, cache } = setup(Approval, { path: '/approval?date=2026-10-05&userId=u2', handler: (url, opts) => {
+    if (url.pathname === '/api/week-locks') return [lock];
+    if (url.pathname === '/api/time-entries/week/2026-10-05') return { weekLock: lock, entries: [row()], summary: { totalHours: 8 } };
+    if (opts.method === 'POST') {
+      decisions.push([url.pathname, JSON.parse(opts.body)]);
+      version++;
+      return Response.json({ error: 'Granska igen', code: 'WEEK_REVIEW_CHANGED' }, { status: 409 });
+    }
+  } });
+  const region = within(await view.findByRole('region', { name: 'Veckor som väntar på attest' }));
+  fireEvent.click(await region.findByRole('button', { name: 'Godkänn' }));
+  assert.ok(view.getByRole('dialog', { name: 'Godkänn vecka' }));
+  version++;
+  await act(async () => { cache.setQueryData(['weekDetails', lock.id], old => ({ ...old, entries: [row()] })); });
+  await waitFor(() => assert.equal(view.queryAllByRole('dialog').length, 0));
+  fireEvent.click(region.getByRole('button', { name: 'Neka eller skicka tillbaka' }));
+  fireEvent.change(region.getByLabelText('Anledning till nekande'), { target: { value: 'Rätta projektet' } });
+  const pending = { localId: 'offline', ownerUserId: user.id, ownerCompanyId: user.companyId };
+  await act(async () => { offline.useOfflineStore.setState({ pendingEntries: [pending] }); });
+  assert.equal(region.queryAllByRole('button', { name: 'Neka vecka' }).length, 0);
+  assert.equal(region.getByRole('button', { name: 'Neka eller skicka tillbaka' }).disabled, true);
+  assert.equal(decisions.length, 0);
+  await act(async () => { offline.useOfflineStore.setState({ pendingEntries: [] }); });
+  fireEvent.click(region.getByRole('button', { name: 'Neka eller skicka tillbaka' }));
+  fireEvent.change(region.getByLabelText('Anledning till nekande'), { target: { value: 'Rätta projektet' } });
+  fireEvent.click(region.getByRole('button', { name: 'Neka vecka' }));
+  await region.findByText(/Kommentar 3/);
+  assert.deepEqual(decisions, [['/api/week-locks/w1/reject', { comment: 'Rätta projektet', reviewedEntries: [{ id: 'e0', revision: 2 }] }]]);
+  assert.equal(region.queryAllByRole('button', { name: 'Neka vecka' }).length, 0);
+});
+
 test('confirming an approval invalidates a previously cached payroll report and week', async () => {
   let approved = false;
   const lock = { id: 'w1', userId: 'u2', user: { id: 'u2', name: 'Annan person' }, status: 'SUBMITTED', weekStartDate: '2026-10-05', totalHours: 40, isCompleteForApproval: true };
   const { view, cache } = setup(Approval, { path: '/approval', handler: (url, options) => {
     if (url.pathname === '/api/week-locks') return [{ ...lock, status: approved ? 'APPROVED' : 'SUBMITTED' }];
     if (url.pathname === '/api/time-entries/week/2026-10-05') return { entries: team().users[0].entries, summary: { totalHours: 40 } };
-    if (url.pathname === '/api/week-locks/w1/approve') { assert.equal(options.method, 'POST'); approved = true; return { ...lock, status: 'APPROVED' }; }
+    if (url.pathname === '/api/week-locks/w1/approve') {
+      assert.equal(options.method, 'POST');
+      assert.deepEqual(JSON.parse(options.body), { reviewedEntries: team().users[0].entries.map(({ id, revision }) => ({ id, revision })) });
+      approved = true;
+      return { ...lock, status: 'APPROVED' };
+    }
   } });
   cache.setQueryData(['report', 'payroll', '2026-10'], { previous: true });
   cache.setQueryData(['week', '2026-10-05'], { weekLock: lock });

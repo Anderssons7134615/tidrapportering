@@ -10,6 +10,29 @@ import { captureFinancialSnapshot } from '../lib/projectMetrics.js';
 const getWeekStart = getWeekStartUtc;
 const requireTimeWriter = requireRoles(['ADMIN', 'SUPERVISOR', 'EMPLOYEE']);
 
+const reviewSchema = z.object({
+  reviewedEntries: z.array(z.object({ id: z.string().min(1), revision: z.number().int().positive() })),
+});
+
+// Compare the entire reviewed set inside the decision transaction. An edit can keep
+// the same total hours and row count while changing the project or activity.
+function assertReviewed(body: unknown, entries: Array<{ id: string; revision: number }>) {
+  const review = reviewSchema.safeParse(body);
+  if (!review.success) {
+    throw Object.assign(new Error('Ladda om appen och granska veckan igen innan du tar beslut.'), {
+      statusCode: 428, code: 'CLIENT_UPDATE_REQUIRED',
+    });
+  }
+  const { reviewedEntries } = review.data;
+  const revisions = new Map(reviewedEntries.map(entry => [entry.id, entry.revision]));
+  if (revisions.size !== reviewedEntries.length || revisions.size !== entries.length ||
+      entries.some(entry => revisions.get(entry.id) !== entry.revision)) {
+    throw Object.assign(new Error('Tidraderna har ändrats. Granska veckan igen innan du tar beslut.'), {
+      statusCode: 409, code: 'WEEK_REVIEW_CHANGED',
+    });
+  }
+}
+
 const getRequiredWeekdayKeys = (weekStartDate: Date) => {
   return Array.from({ length: 5 }, (_, index) => {
     return toDateKey(addUtcDays(weekStartDate, index));
@@ -244,6 +267,7 @@ const weekLockRoutes: FastifyPluginAsync = async (fastify) => {
           },
           orderBy: { id: 'asc' },
         });
+        assertReviewed(request.body, entries);
         const missingRequiredWeekdays = getMissingRequiredWeekdays(weekLock.weekStartDate, entries);
         if (entries.length === 0) throw Object.assign(new Error('Inga tidrader finns för veckan'), { statusCode: 400 });
         const allowIncompleteWeekApproval = entries[0].user.allowIncompleteWeekApproval;
@@ -336,6 +360,7 @@ const weekLockRoutes: FastifyPluginAsync = async (fastify) => {
           select: { id: true, revision: true, status: true },
           orderBy: { id: 'asc' },
         });
+        assertReviewed(request.body, entries);
         if (!entries.length || entries.some(entry => entry.status !== 'SUBMITTED')) {
           throw Object.assign(new Error('Veckans tidrader är inte i ett attesterbart läge'), { statusCode: 409 });
         }

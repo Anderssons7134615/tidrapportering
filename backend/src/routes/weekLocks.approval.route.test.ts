@@ -63,7 +63,8 @@ test('admin can approve own submitted week while supervisor self approval stays 
 
   const app = await appWithRole();
   try {
-    const adminResponse = await app.inject({ method: 'POST', url: '/api/week-locks/lock-1/approve', headers: { 'x-test-role': 'ADMIN' } });
+    const payload = { reviewedEntries: entries.map(({ id, revision }) => ({ id, revision })) };
+    const adminResponse = await app.inject({ method: 'POST', url: '/api/week-locks/lock-1/approve', headers: { 'x-test-role': 'ADMIN' }, payload });
     assert.equal(adminResponse.statusCode, 200);
     assert.deepEqual(lockWhere, { id: 'lock-1', user: { companyId: 'company-a' } });
     assert.equal(transactionCount, 1);
@@ -79,6 +80,12 @@ test('admin can approve own submitted week while supervisor self approval stays 
     assert.equal(supervisorResponse.statusCode, 403);
     assert.equal(supervisorResponse.json().error, 'Endast admin kan godkänna sin egen vecka. Arbetsledare behöver en annan attestant.');
     assert.equal(transactionCount, 1);
+    const oldClient = await app.inject({ method: 'POST', url: '/api/week-locks/lock-1/approve', headers: { 'x-test-role': 'ADMIN' } });
+    assert.equal(oldClient.statusCode, 428);
+    const stale = await app.inject({ method: 'POST', url: '/api/week-locks/lock-1/approve', headers: { 'x-test-role': 'ADMIN' },
+      payload: { reviewedEntries: payload.reviewedEntries.map(row => ({ ...row, revision: 2 })) } });
+    assert.equal(stale.statusCode, 409);
+    assert.equal(entryUpdates.length, 5);
   } finally {
     (prisma.weekLock as any).findFirst = originalFindFirst;
     (prisma as any).$transaction = originalTransaction;

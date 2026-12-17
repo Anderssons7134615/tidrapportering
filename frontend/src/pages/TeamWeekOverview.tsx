@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { timeEntriesApi } from '../services/api';
 import type { TeamWeekAttentionStatus, TeamWeekSummaryDay, TeamWeekSummaryUser } from '../types';
-import { AppShell, EmptyState, PageHeader, ReviewSummary, StatusBadge, TaskSection } from '../components/ui/design';
+import { AppShell, EmptyState, PageHeader, StatusBadge, TaskSection } from '../components/ui/design';
 import { formatDate, formatHours, parseDateOnlyLocal } from '../utils/format';
 import { todayInStockholm, validDateKey } from '../utils/timeLinks';
 import { QueryError } from '../components/ui/QueryError';
@@ -58,6 +58,18 @@ const filterTabs = [
 ] as const;
 
 type FilterId = typeof filterTabs[number]['id'];
+
+// The most urgent badge is not the only filter a week can belong to.
+function matchesFilter(user: TeamWeekSummaryUser, filter: FilterId) {
+  if (filter === 'all') return true;
+  if (user.status === 'APPROVED') return false;
+  switch (filter) {
+    case 'pending': return user.status === 'SUBMITTED';
+    case 'missing': return user.missingDays.length > 0;
+    case 'deviation': return user.status === 'REJECTED' || (user.hasDeviation ?? user.attentionStatus === 'DEVIATION');
+    case 'needs-action': return user.needsAction || user.status === 'SUBMITTED' || user.status === 'REJECTED';
+  }
+}
 
 function teamWeekParams(weekStart: string, userId: string, day: string | null) {
   const params = new URLSearchParams({ date: weekStart, userId });
@@ -107,31 +119,15 @@ export default function TeamWeekOverview() {
     });
   }, [data?.users]);
 
-  const filteredUsers = useMemo(() => {
+  const groups = useMemo(() => {
     const q = search.trim().toLowerCase();
-
-    return sortedUsers.filter((user) => {
-      const matchesFilter =
-        activeFilter === 'all'
-          ? true
-          : activeFilter === 'needs-action'
-            ? user.needsAction || user.status === 'SUBMITTED' || user.status === 'REJECTED'
-            : activeFilter === 'missing'
-              ? user.attentionStatus === 'MISSING'
-              : activeFilter === 'pending'
-                ? user.attentionStatus === 'PENDING'
-                : user.attentionStatus === 'DEVIATION' || user.attentionStatus === 'REJECTED';
-
-      if (!matchesFilter) return false;
-      if (!q) return true;
-
-      const projectMatch = (user.projects || []).some((project) =>
-        `${project.projectCode} ${project.projectName}`.toLowerCase().includes(q)
-      );
-
-      return user.userName.toLowerCase().includes(q) || projectMatch;
-    });
-  }, [activeFilter, search, sortedUsers]);
+    const matches = !q ? sortedUsers : sortedUsers.filter(user =>
+      user.userName.toLowerCase().includes(q) ||
+      user.projects.some(project => `${project.projectCode} ${project.projectName}`.toLowerCase().includes(q))
+    );
+    return filterTabs.map(tab => ({ ...tab, users: matches.filter(user => matchesFilter(user, tab.id)) }));
+  }, [search, sortedUsers]);
+  const filteredUsers = groups.find(tab => tab.id === activeFilter)!.users;
 
   useEffect(() => {
     if (!scrollToUser.current || !filteredUsers.length) return;
@@ -140,18 +136,6 @@ export default function TeamWeekOverview() {
     (day || row)?.scrollIntoView({ block: 'center', inline: 'nearest' });
     scrollToUser.current = null;
   }, [filteredUsers]);
-
-  const totals = useMemo(() => {
-    const users = data?.users || [];
-    return {
-      missingUsers: data?.totals.missingUsers ?? users.filter((u) => u.attentionStatus === 'MISSING').length,
-      pendingUsers: data?.totals.pendingUsers ?? users.filter((u) => u.attentionStatus === 'PENDING').length,
-      deviationUsers: data?.totals.deviationUsers ?? users.filter((u) => u.attentionStatus === 'DEVIATION' || u.attentionStatus === 'REJECTED').length,
-      approvedUsers: data?.totals.approvedUsers ?? users.filter((u) => u.attentionStatus === 'APPROVED').length,
-      needsActionUsers: data?.totals.needsActionUsers ?? users.filter((u) => u.needsAction).length,
-      totalHours: data?.totals.totalHours ?? 0,
-    };
-  }, [data]);
 
   const navigateWeek = (dir: 'prev' | 'next') => {
     const nextDate = dir === 'prev' ? subWeeks(weekStart, 1) : addWeeks(weekStart, 1);
@@ -185,15 +169,12 @@ export default function TeamWeekOverview() {
         }
       />
 
-      {!isLoading && !isError && data && <ReviewSummary>
-        <p className="text-sm leading-6 text-graphite-700">
-          <strong className="text-graphite-950">{totals.needsActionUsers} personer</strong> behöver följas upp. {totals.missingUsers} saknar tid, {totals.pendingUsers} väntar attest och {totals.deviationUsers} har avvikelse. Totalt <strong className="tabular-nums text-graphite-950">{formatHours(totals.totalHours)}</strong>.
-        </p>
-      </ReviewSummary>}
-
       <TaskSection className="team-week-section space-y-4">
-        <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
-          <HelpHeading title="Rapporteringskontroll" help="Vardagar till och med idag förväntas vara rapporterade, utom för personer med undantag." />
+        <div className="flex flex-col gap-2 xl:flex-row xl:items-center xl:justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <HelpHeading title="Rapporteringskontroll" help="Vardagar till och med idag ska ha tid, utom för personer med undantag. En person kan visas i flera filter och räknas en gång per filter." />
+            {data && !isError && <p className="text-sm text-graphite-600">Hela teamet <strong className="tabular-nums text-graphite-950">{formatHours(data.totals.totalHours)}</strong></p>}
+          </div>
 
           <div className="relative w-full xl:w-80">
             <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -208,18 +189,23 @@ export default function TeamWeekOverview() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-graphite-200">
-          {filterTabs.map((tab) => (
+        <div className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap sm:items-center" role="group" aria-label="Filtrera teamveckan">
+          {groups.map((tab) => (
             <button
               key={tab.id}
               type="button"
               onClick={() => setActiveFilter(tab.id)}
+              aria-label={tab.label}
+              aria-describedby={data && !isError ? `team-count-${tab.id}` : undefined}
               aria-pressed={activeFilter === tab.id}
-              className={`min-h-11 min-w-11 whitespace-nowrap border-b-2 px-1 py-2 text-[13px] font-medium transition ${
-                activeFilter === tab.id ? 'border-primary-600 text-primary-800' : 'border-transparent text-graphite-600 hover:border-graphite-300 hover:text-graphite-950'
+              className={`flex min-h-11 min-w-11 items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-left text-[13px] font-medium motion-safe:transition-colors sm:px-3 ${
+                activeFilter === tab.id ? 'border-primary-600 bg-primary-50 font-semibold text-primary-800' : 'border-graphite-200 text-graphite-700 hover:border-primary-300 hover:bg-primary-50'
               }`}
             >
               {tab.label}
+              {data && !isError && <span id={`team-count-${tab.id}`} className={`min-w-6 rounded-full px-1.5 py-0.5 text-center text-xs font-semibold tabular-nums ${activeFilter === tab.id ? 'bg-primary-700 text-white' : 'bg-graphite-100 text-graphite-700'}`}>
+                {tab.users.length}<span className="sr-only">{tab.users.length === 1 ? ' person' : ' personer'}</span>
+              </span>}
             </button>
           ))}
           <button type="button" className="ml-auto min-h-11 px-2 text-xs font-medium text-graphite-600 hover:text-primary-800" aria-pressed={showWeekend} onClick={() => {
@@ -288,7 +274,7 @@ function TeamWeekUserRow({
   const attention = attentionMeta[user.attentionStatus || 'OK'] || attentionMeta.OK;
   const missingDays = user.missingDays || [];
   const missingText = user.allowIncompleteWeekApproval ? 'Full vecka krävs inte' : missingDays.length
-    ? `${missingDays.length} saknade dag${missingDays.length === 1 ? '' : 'ar'}`
+    ? missingDays.length === 1 ? '1 saknad dag' : `${missingDays.length} saknade dagar`
     : 'Inga saknade vardagar';
 
   // The summary contains only recent rows. Day details require the complete week.
@@ -339,7 +325,7 @@ function TeamWeekUserRow({
                     </tr>
                   ) : (
                     user.projects.map((project) => (
-                      <tr key={`${user.userId}-${project.projectId || 'intern'}`} className="border-t border-slate-100">
+                      <tr key={`${user.userId}-${project.projectId || project.projectCode}`} className="border-t border-slate-100">
                         <td className="px-3 py-2 font-medium text-slate-900">{project.projectName}</td>
                         <td className="px-3 py-2 text-slate-600">{project.projectCode}</td>
                         <td className="px-3 py-2 text-right text-slate-800">{formatHours(project.hours)}</td>
@@ -374,7 +360,7 @@ function TeamWeekUserRow({
                     entries.map((entry) => (
                       <tr key={entry.id} className="border-t border-slate-100">
                         <td className="px-3 py-2 text-slate-700">{formatDate(entry.date)}</td>
-                        <td className="px-3 py-2 font-medium text-slate-900">{entry.project?.name || 'Intern tid'}</td>
+                        <td className="px-3 py-2 font-medium text-slate-900">{entry.project?.name || (entry.activity?.category === 'ABSENCE' ? 'Frånvaro' : 'Intern tid')}</td>
                         <td className="px-3 py-2 text-slate-600">{entry.activity?.name || '-'}</td>
                         <td className="px-3 py-2 text-right text-slate-800">{formatHours(entry.hours)}</td>
                       </tr>
@@ -414,28 +400,28 @@ function ActionPanel({ user, weekStart, selectedDay }: { user: TeamWeekSummaryUs
     );
   }
 
-  const warnings = [
+  const warnings = Array.from(new Set([
     ...(user.missingDays || []).map((date) => `Saknar tid ${formatDate(date)}`),
     ...(user.deviations || []).map((deviation) => deviation.date ? `${deviation.type} ${formatDate(deviation.date)}` : deviation.type),
-  ];
+  ]));
+  const attention = user.status === 'REJECTED' || warnings.length > 0;
 
   return (
     <div className="grid gap-3 border-y border-graphite-200 bg-white px-4 py-3 lg:grid-cols-[1fr_auto] lg:items-center">
       <div>
         <div className="flex items-center gap-2">
-          {user.attentionStatus === 'MISSING' ? <UserX className="h-4 w-4 text-rose-600" /> : <AlertTriangle className="h-4 w-4 text-amber-600" />}
+          {user.attentionStatus === 'MISSING' ? <UserX className="h-4 w-4 text-rose-600" />
+            : attention ? <AlertTriangle className="h-4 w-4 text-amber-600" /> : <CheckCircle2 className="h-4 w-4 text-emerald-600" />}
           <p className="font-semibold text-slate-900">
-            {user.needsAction ? 'Följ upp den här personen' : 'Veckan ser okej ut'}
+            {user.status === 'REJECTED' ? 'Veckan behöver rättas' : attention ? 'Följ upp den här personen' : 'Inga avvikelser hittades'}
           </p>
         </div>
-        <p className="mt-1 text-sm text-slate-500">
-          {warnings.length ? warnings.slice(0, 3).join(' · ') : 'Inga tydliga avvikelser hittades.'}
-        </p>
+        {warnings.length > 0 && <p className="mt-1 text-sm text-slate-500">{warnings.join(' · ')}</p>}
       </div>
 
       <div className="flex flex-wrap gap-2">
         {user.status === 'SUBMITTED' && (
-          <Link to="/approval" className="btn-primary">
+          <Link to={`/approval?${teamWeekParams(weekStart, user.userId, null)}`} className="btn-primary">
             <FileCheck2 className="h-4 w-4" />
             Attestera
           </Link>

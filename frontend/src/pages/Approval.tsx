@@ -1,10 +1,9 @@
 import { useOfflineStore } from '../stores/offlineStore';
-import { ownsOperation } from '../services/timeWriteQueue';
-import { saveTimeWrite } from '../services/timeWriteQueue';
+import { ownsOperation, saveTimeWrite } from '../services/timeWriteQueue';
 import { refreshTimeQueries } from '../utils/timeQueries';
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { addDays, format } from 'date-fns';
 import { sv } from 'date-fns/locale';
 import { CheckCircle, ChevronDown, Loader2, PencilLine, Plus, Trash2, Unlock, XCircle } from 'lucide-react';
@@ -13,20 +12,32 @@ import { timeEntriesApi, weekLocksApi } from '../services/api';
 import { ApprovalSkeleton } from '../components/ui/Skeleton';
 import { useAuthStore } from '../stores/authStore';
 import type { TimeEntry, WeekLock } from '../types';
-import { AppShell, ConfirmDialog, DataList, DataRow, DataTable, EmptyState, PageHeader, ReviewSummary, StatusBadge, TaskSection } from '../components/ui/design';
+import { AppShell, ConfirmDialog, DataList, DataRow, DataTable, EmptyState, PageHeader, StatusBadge, TaskSection } from '../components/ui/design';
 import { QueryError } from '../components/ui/QueryError';
 import { HelpHeading } from '../components/ui/HelpHeading';
+import { IdentityMark } from '../components/ui/IdentityMark';
 import { formatHours, parseDateOnlyLocal, toDateInputValue } from '../utils/format';
 
 const weekdayLabels = ['Mån', 'Tis', 'Ons', 'Tor', 'Fre', 'Lör', 'Sön'];
 
+type ApprovalBlock = { label: string; reason: string };
+type Decision = { kind: 'approve' | 'reject'; lock: WeekLock; entries: TimeEntry[] };
+
+function approvalParams(lock: WeekLock) {
+  return new URLSearchParams({ date: toDateInputValue(lock.weekStartDate), userId: lock.userId });
+}
+
+function missingProject(entry: TimeEntry) {
+  return !entry.projectId && entry.activity?.category !== 'ABSENCE' && entry.activity?.category !== 'INTERNAL';
+}
+
 export default function Approval() {
   const queryClient = useQueryClient();
   const user = useAuthStore((state) => state.user);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [params, setParams] = useSearchParams();
   const [rejectComment, setRejectComment] = useState('');
-  const [rejectingId, setRejectingId] = useState<string | null>(null);
-  const [approvalCandidate, setApprovalCandidate] = useState<WeekLock | null>(null);
+  const [decision, setDecision] = useState<Decision | null>(null);
+  const approvalCandidate = decision?.kind === 'approve' ? decision.lock : null;
   const [unlockCandidate, setUnlockCandidate] = useState<WeekLock | null>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<TimeEntry | null>(null);
 
@@ -35,11 +46,26 @@ export default function Approval() {
     queryFn: () => weekLocksApi.list(),
   });
 
-  const expandedLock = weekLocks?.find((lock) => lock.id === expandedId);
+  // A link may select a submitted week only from this reviewer's own list.
+  const selectedDate = params.get('date');
+  const selectedUser = params.get('userId');
+  const expandedLock = weekLocks?.find(lock => lock.status === 'SUBMITTED' &&
+    lock.userId === selectedUser && toDateInputValue(lock.weekStartDate) === selectedDate);
+  const expandedId = expandedLock?.id;
+  useEffect(() => {
+    if (!expandedId) return;
+    const controls = document.querySelectorAll<HTMLElement>('[data-week-review][aria-expanded="true"]');
+    for (const control of controls) {
+      if (!control.getClientRects().length) continue;
+      const bounds = control.getBoundingClientRect();
+      if (bounds.top < 76 || bounds.bottom > window.innerHeight - 100) control.scrollIntoView({ block: 'start' });
+    }
+  }, [expandedId]);
 
   const {
     data: weekDetails,
     isLoading: isLoadingDetails,
+    isFetching: isFetchingDetails,
     isError: isWeekDetailsError,
     error: weekDetailsError,
     refetch: refetchWeekDetails,
@@ -50,31 +76,32 @@ export default function Approval() {
       return timeEntriesApi.getWeek(toDateInputValue(expandedLock.weekStartDate), expandedLock.userId);
     },
     enabled: Boolean(expandedLock),
+    staleTime: 0,
   });
 
   const invalidateApprovalData = () => {
     void refreshTimeQueries(queryClient);
   };
 
-  const approveMutation = useMutation({
-    mutationFn: (id: string) => weekLocksApi.approve(id),
-    onSuccess: () => {
-      toast.success('Vecka godkänd');
-      setApprovalCandidate(null);
-      invalidateApprovalData();
+  const decisionMutation = useMutation({
+    mutationFn: ({ lock, kind, entries, comment }: Decision & { comment: string }) => {
+      const reviewed = entries.map(({ id, revision }) => ({ id, revision }));
+      return kind === 'approve' ? weekLocksApi.approve(lock.id, reviewed) : weekLocksApi.reject(lock.id, comment, reviewed);
     },
-    onError: (error: Error) => toast.error(error.message),
-  });
-
-  const rejectMutation = useMutation({
-    mutationFn: ({ id, comment }: { id: string; comment: string }) => weekLocksApi.reject(id, comment),
-    onSuccess: () => {
-      toast.success('Vecka nekad');
-      setRejectingId(null);
+    onSuccess: (_, { kind }) => {
+      toast.success(kind === 'approve' ? 'Vecka godkänd' : 'Vecka nekad');
+      setDecision(null);
       setRejectComment('');
+      setParams({}, { replace: true });
       invalidateApprovalData();
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: (error: Error & { status?: number }) => {
+      toast.error(error.message);
+      if (error.status === 409 || error.status === 428) {
+        setDecision(null);
+        invalidateApprovalData();
+      }
+    },
   });
 
   const unlockMutation = useMutation({
@@ -98,11 +125,46 @@ export default function Approval() {
   });
 
   const pendingTimeChanges = useOfflineStore(state => state.pendingEntries).some(ownsOperation);
-  const pendingLocks = weekLocks?.filter((lock) => lock.status === 'SUBMITTED') || [];
+  const pendingLocks = useMemo(() => weekLocks?.filter(lock => lock.status === 'SUBMITTED') || [], [weekLocks]);
   const processedLocks = weekLocks?.filter((lock) => lock.status !== 'SUBMITTED') || [];
   const pendingHours = pendingLocks.reduce((sum, lock) => sum + (lock.totalHours || 0), 0);
-  const canApproveLock = (lock: WeekLock) => !pendingTimeChanges && (lock.userId !== user?.id || user?.role === 'ADMIN');
   const approvalIsOwnWeek = approvalCandidate?.userId === user?.id;
+  const selfApproval = expandedLock?.userId === user?.id && user?.role === 'ADMIN';
+  const staleDetails = expandedLock && weekDetails && (
+    weekDetails.entries.some(entry => !entry.id || !Number.isInteger(entry.revision) || entry.revision < 1) ||
+    weekDetails.weekLock === null ||
+    (weekDetails.weekLock && (weekDetails.weekLock.id !== expandedId || weekDetails.weekLock.status !== 'SUBMITTED')) ||
+    (expandedLock.entryCount != null && expandedLock.entryCount !== weekDetails.entries.length) ||
+    (expandedLock.totalHours != null && weekDetails.summary && Math.abs(weekDetails.summary.totalHours - expandedLock.totalHours) > 1e-9)
+  );
+  const staleReason = 'Veckan har ändrats. Hämta den igen och kontrollera tidraderna.';
+  const decisionBlock: ApprovalBlock | null =
+    pendingTimeChanges ? { label: 'Synka först', reason: 'Synka sparade tidsändringar och kontrollera veckan före beslut.' }
+    : !weekDetails || isWeekDetailsError || isFetchingDetails ? { label: 'Granska först', reason: 'Hämta och granska tidraderna innan du tar beslut.' }
+    : staleDetails ? { label: 'Läs in igen', reason: staleReason }
+    : !weekDetails.entries.length ? { label: 'Inga tidrader', reason: 'Veckan behöver innehålla tidrader för att kunna granskas.' }
+    : null;
+  const approvalBlock = decisionBlock || (
+    expandedLock?.userId === user?.id && !selfApproval ? { label: 'Egen vecka', reason: 'Endast admin kan attestera sin egen vecka.' }
+    : expandedLock?.isCompleteForApproval === false ? { label: 'Ej komplett', reason: 'Veckan saknar tid måndag till fredag.' }
+    : null
+  );
+  // A background refresh must never substitute new rows into an open confirmation.
+  const currentDecision = decision && decision.lock.id === expandedId && decision.entries === weekDetails?.entries &&
+    !(decision.kind === 'approve' ? approvalBlock : decisionBlock);
+  useEffect(() => {
+    if (decision && !currentDecision) setDecision(null);
+  }, [decision, currentDecision]);
+
+  const beginDecision = (kind: Decision['kind']) => {
+    if (!expandedLock || !weekDetails || decisionMutation.isPending || (kind === 'approve' ? approvalBlock : decisionBlock)) return;
+    setDecision({ kind, lock: expandedLock, entries: weekDetails.entries });
+  };
+  const submitDecision = () => {
+    if (!decision || !currentDecision || decisionMutation.isPending) return;
+    if (decision.kind === 'reject' && !rejectComment.trim()) return;
+    decisionMutation.mutate({ ...decision, comment: rejectComment.trim() });
+  };
 
   const rows = useMemo(() => {
     return pendingLocks.map((lock) => {
@@ -116,18 +178,41 @@ export default function Approval() {
         return {
           date: day,
           hours: detailsLoaded ? entries.reduce((sum, entry) => sum + entry.hours, 0) : null,
-          entries,
+          missing: index < 5 && !lock.allowIncompleteWeekApproval && detailsLoaded && entries.length === 0,
         };
       });
       return { lock, weekStart, dayHours, detailsLoaded, deviations: getLockDeviations(lock, details, detailsLoaded) };
     });
   }, [pendingLocks, expandedId, weekDetails]);
 
-  const toggleLock = (id: string) => {
-    setRejectingId(null);
+  const toggleLock = (lock: WeekLock) => {
+    setDecision(null);
     setRejectComment('');
-    setExpandedId((current) => (current === id ? null : id));
+    setParams(expandedId === lock.id ? {} : approvalParams(lock), { replace: true });
   };
+
+  const detailsPanel = (lock: WeekLock, layout: 'mobile' | 'desktop') => renderWeekDetails({
+    lock,
+    layout,
+    entries: weekDetails?.entries || [],
+    isLoading: isLoadingDetails,
+    isError: isWeekDetailsError || Boolean(staleDetails),
+    error: staleDetails ? new Error(staleReason) : weekDetailsError,
+    onRetry: () => { void refetchWeekLocks(); void refetchWeekDetails(); },
+    rejecting: Boolean(currentDecision && decision?.kind === 'reject'),
+    rejectComment,
+    setRejectComment,
+    onStartReject: () => beginDecision('reject'),
+    onCancelReject: () => { setDecision(null); setRejectComment(''); },
+    onReject: submitDecision,
+    decisionPending: decisionMutation.isPending,
+    canReject: !decisionBlock,
+    deleteEntryMutation,
+    onDeleteEntry: setDeleteCandidate,
+    approvalBlock,
+    selfApproval,
+    onApprove: () => beginDecision('approve'),
+  });
 
   if (isLoading) return <ApprovalSkeleton />;
   if (isWeekLocksError) {
@@ -151,17 +236,16 @@ export default function Approval() {
         title="Attestering"
         help="Granska veckor per anställd, hitta avvikelser och godkänn när allt stämmer."
       />
-
-      <ReviewSummary>
-        <p className="text-sm leading-6 text-graphite-700">
-          <strong className="text-graphite-950">{pendingLocks.length} veckor</strong> väntar på granskning, totalt{' '}
-          <strong className="tabular-nums text-graphite-950">{formatHours(pendingHours)}</strong>.
-        </p>
-      </ReviewSummary>
+      {selectedDate && selectedUser && !expandedLock && (
+        <p role="status" className="text-sm text-amber-800">Den valda veckan finns inte bland veckorna som väntar på attest.</p>
+      )}
 
       <TaskSection
+        className="approval-review"
         title={<HelpHeading title="Veckor att granska" help="Öppna en rad för att läsa och rätta dess tidrader innan beslut." />}
-        action={<StatusBadge label={`${pendingLocks.length} väntar`} tone={pendingLocks.length ? 'yellow' : 'green'} />}
+        action={<p className="text-sm tabular-nums text-graphite-700">
+          {pendingLocks.length} {pendingLocks.length === 1 ? 'vecka' : 'veckor'} · <strong className="text-graphite-950">{formatHours(pendingHours)}</strong>
+        </p>}
       >
 
         {!pendingLocks.length ? (
@@ -172,43 +256,25 @@ export default function Approval() {
             <DataList>
               {rows.map(({ lock, weekStart, detailsLoaded, deviations }) => (
                 <DataRow key={lock.id} className="flex-wrap items-start">
-                  <div className="min-w-0">
-                    <p className="font-semibold text-graphite-950">{lock.user?.name}</p>
-                    <p className="mt-1 text-sm text-graphite-600">Vecka {format(weekStart, 'w', { locale: sv })} · {format(weekStart, 'd/M')} - {format(addDays(weekStart, 6), 'd/M')} · <strong>{formatHours(lock.totalHours)}</strong></p>
-                    {lock.allowIncompleteWeekApproval && <p className="mt-1 text-sm text-graphite-600">Full vecka krävs inte</p>}
-                    <p className="mt-2 text-sm font-medium text-graphite-700">
-                      {deviations.length ? deviations.join(' · ') : detailsLoaded ? 'Inga avvikelser' : 'Öppna för att kontrollera avvikelser'}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => toggleLock(lock.id)}
-                    aria-expanded={expandedId === lock.id}
-                    aria-controls={`approval-details-${lock.id}`}
-                    className="btn-secondary shrink-0"
-                  >
-                    {expandedId === lock.id ? 'Stäng' : 'Granska'}
+                  <button type="button" className="approval-person flex min-h-11 w-full min-w-0 items-center gap-2.5 text-left"
+                    onClick={() => toggleLock(lock)} aria-expanded={expandedId === lock.id} data-week-review
+                    aria-controls={`approval-mobile-${lock.id}`}
+                    aria-label={`${expandedId === lock.id ? 'Stäng' : 'Granska'} ${lock.user?.name}, vecka ${format(weekStart, 'w', { locale: sv })}, ${formatHours(lock.totalHours)}`}>
+                    <IdentityMark name={lock.user?.name || '?'} identity={lock.userId} person />
+                    <span className="min-w-0 flex-1">
+                      <span className="approval-name block font-semibold text-graphite-950 [overflow-wrap:anywhere]">{lock.user?.name}</span>
+                      <span className="mt-1 block text-xs text-graphite-600">Vecka {format(weekStart, 'w', { locale: sv })} · {format(weekStart, 'd/M')} – {format(addDays(weekStart, 6), 'd/M')}</span>
+                    </span>
+                    <strong className="tabular-nums">{formatHours(lock.totalHours)}</strong>
+                    <ChevronDown aria-hidden="true" size={16} className={expandedId === lock.id ? 'rotate-180' : ''} />
                   </button>
+                  {lock.allowIncompleteWeekApproval && <p className="text-sm text-graphite-600">Full vecka krävs inte</p>}
+                  {(deviations.length > 0 || detailsLoaded) && <p className="text-sm font-medium text-graphite-700">
+                    {deviations.length ? deviations.join(' · ') : 'Inga avvikelser'}
+                  </p>}
                   {expandedId === lock.id && (
-                    <div id={`approval-details-${lock.id}`} className="basis-full border-t border-graphite-200 pt-4">
-                      {renderWeekDetails({
-                        lock,
-                        entries: weekDetails?.entries || [],
-                        isLoading: isLoadingDetails,
-                        isError: isWeekDetailsError,
-                        error: weekDetailsError,
-                        onRetry: () => void refetchWeekDetails(),
-                        rejectingId,
-                        rejectComment,
-                        setRejectComment,
-                        setRejectingId,
-                        rejectMutation,
-                        deleteEntryMutation,
-                        onDeleteEntry: setDeleteCandidate,
-                        canApprove: canApproveLock(lock),
-                        selfApproval: lock.userId === user?.id && user?.role === 'ADMIN',
-                        onApprove: () => setApprovalCandidate(lock),
-                      })}
+                    <div id={`approval-mobile-${lock.id}`} className="min-w-0 basis-full border-t border-graphite-200 pt-4">
+                      {detailsPanel(lock, 'mobile')}
                     </div>
                   )}
                 </DataRow>
@@ -232,11 +298,13 @@ export default function Approval() {
               <tbody>
                 {rows.map(({ lock, weekStart, dayHours, detailsLoaded, deviations }) => (
                   <Fragment key={lock.id}>
-                    <tr className="border-b border-graphite-100 align-middle hover:bg-primary-50/60">
+                    <tr className="approval-row border-b border-graphite-100 align-middle">
                       <td className="px-3 py-3">
-                        <button type="button" onClick={() => toggleLock(lock.id)} aria-expanded={expandedId === lock.id} aria-controls={`approval-details-${lock.id}`} className="flex min-h-11 items-center gap-2 font-semibold text-graphite-950">
-                          <ChevronDown className={`h-4 w-4 transition ${expandedId === lock.id ? 'rotate-180' : ''}`} />
-                          {lock.user?.name}
+                        <button type="button" onClick={() => toggleLock(lock)} data-week-review aria-expanded={expandedId === lock.id}
+                          aria-controls={`approval-details-${lock.id}`} className="approval-person flex min-h-11 items-center gap-2 text-left font-semibold text-graphite-950">
+                          <IdentityMark name={lock.user?.name || '?'} identity={lock.userId} person />
+                          <span className="approval-name">{lock.user?.name}</span>
+                          <ChevronDown aria-hidden="true" className={`h-4 w-4 shrink-0 motion-safe:transition-transform ${expandedId === lock.id ? 'rotate-180' : ''}`} />
                         </button>
                         <p className="text-xs text-graphite-500">{lock.user?.email}</p>
                       </td>
@@ -246,8 +314,8 @@ export default function Approval() {
                       </td>
                       {dayHours.map((day) => (
                         <td key={toDateInputValue(day.date)} className="px-2 py-3 text-center">
-                          <div className={`border-y px-2 py-1.5 ${day.hours == null ? 'border-graphite-100 text-graphite-500' : day.hours > 10 ? 'border-rose-200 bg-rose-50 text-rose-700' : day.hours === 0 ? 'border-amber-200 bg-amber-50 text-amber-800' : 'border-graphite-100 text-graphite-900'}`}>
-                            <p className="font-semibold">{day.hours == null ? '-' : formatHours(day.hours)}</p>
+                          <div className={`border-y px-2 py-1.5 ${day.missing ? 'border-amber-200 bg-amber-50 text-amber-800' : !day.hours ? 'border-graphite-100 text-graphite-500' : day.hours > 10 ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-graphite-100 text-graphite-900'}`}>
+                            <p className="font-semibold">{day.missing ? 'Saknas' : day.hours == null ? '–' : formatHours(day.hours)}</p>
                           </div>
                         </td>
                       ))}
@@ -268,39 +336,22 @@ export default function Approval() {
                       <td className="px-3 py-3 text-right">
                         <div className="flex flex-col items-end gap-1">
                           <button
-                            onClick={() => setApprovalCandidate(lock)}
-                            disabled={approveMutation.isPending || !detailsLoaded || isLoadingDetails || isWeekDetailsError || lock.isCompleteForApproval === false || !canApproveLock(lock)}
+                            onClick={() => beginDecision('approve')}
+                            disabled={Boolean(decision) || decisionMutation.isPending || !detailsLoaded || Boolean(approvalBlock)}
                             className="btn-success disabled:cursor-not-allowed disabled:opacity-50"
-                            title={!detailsLoaded ? 'Öppna veckan och granska tidraderna innan du godkänner' : !canApproveLock(lock) ? 'Endast admin kan godkänna sin egen vecka' : lock.isCompleteForApproval === false ? 'Kan inte godkänna: veckan saknar tid måndag-fredag' : lock.userId === user?.id ? 'Godkänn din egen vecka. Självattesten loggas.' : 'Godkänn vecka'}
+                            title={!detailsLoaded ? 'Öppna veckan och granska tidraderna innan du godkänner' : approvalBlock?.reason || (selfApproval ? 'Godkänn din egen vecka. Självattesten loggas.' : 'Godkänn vecka')}
                           >
                             <CheckCircle className="h-4 w-4" />
-                            {!detailsLoaded ? 'Granska först' : !canApproveLock(lock) ? 'Egen vecka' : lock.isCompleteForApproval === false ? 'Ej komplett' : lock.userId === user?.id ? 'Godkänn egen' : 'Godkänn'}
+                            {!detailsLoaded ? 'Granska först' : approvalBlock?.label || (selfApproval ? 'Godkänn egen' : 'Godkänn')}
                           </button>
-                          {detailsLoaded && !canApproveLock(lock) && <span className="max-w-40 text-xs leading-4 text-graphite-600">Endast admin kan attestera egen vecka.</span>}
+                          {detailsLoaded && approvalBlock && <span className="max-w-40 text-xs leading-4 text-graphite-600">{approvalBlock.reason}</span>}
                         </div>
                       </td>
                     </tr>
                     {expandedId === lock.id && (
                       <tr className="border-b border-graphite-200 bg-graphite-50">
                         <td id={`approval-details-${lock.id}`} colSpan={13} className="px-3 py-4">
-                          {renderWeekDetails({
-                            lock,
-                        entries: weekDetails?.entries || [],
-                        isLoading: isLoadingDetails,
-                        isError: isWeekDetailsError,
-                        error: weekDetailsError,
-                        onRetry: () => void refetchWeekDetails(),
-                        rejectingId,
-                            rejectComment,
-                            setRejectComment,
-                            setRejectingId,
-                            rejectMutation,
-                            deleteEntryMutation,
-                            onDeleteEntry: setDeleteCandidate,
-                            canApprove: canApproveLock(lock),
-                            selfApproval: lock.userId === user?.id && user?.role === 'ADMIN',
-                            onApprove: () => setApprovalCandidate(lock),
-                          })}
+                          {detailsPanel(lock, 'desktop')}
                         </td>
                       </tr>
                     )}
@@ -337,9 +388,9 @@ export default function Approval() {
         </TaskSection>
       )}
       <ConfirmDialog
-        open={Boolean(approvalCandidate)}
-        onClose={() => setApprovalCandidate(null)}
-        onConfirm={() => approvalCandidate && !pendingTimeChanges && approveMutation.mutate(approvalCandidate.id)}
+        open={Boolean(approvalCandidate && currentDecision)}
+        onClose={() => setDecision(null)}
+        onConfirm={submitDecision}
         title={approvalIsOwnWeek ? 'Attestera din egen vecka' : 'Godkänn vecka'}
         description={approvalCandidate ? approvalIsOwnWeek
           ? `Du attesterar din egen vecka med ${formatHours(approvalCandidate.totalHours)} rapporterad tid. Självattesten sparas i auditloggen.`
@@ -348,7 +399,7 @@ export default function Approval() {
         confirmLabel={approvalIsOwnWeek ? 'Attestera egen vecka' : 'Godkänn vecka'}
         confirmVariant="success"
         consequence="Godkännandet loggas. Veckan kan öppnas igen om tiden behöver rättas."
-        isLoading={approveMutation.isPending}
+        isLoading={decisionMutation.isPending}
       />
       <ConfirmDialog
         open={Boolean(unlockCandidate)}
@@ -376,36 +427,44 @@ export default function Approval() {
 
 function renderWeekDetails({
   lock,
+  layout,
   entries,
   isLoading,
   isError,
   error,
   onRetry,
-  rejectingId,
+  rejecting,
   rejectComment,
   setRejectComment,
-  setRejectingId,
-  rejectMutation,
+  onStartReject,
+  onCancelReject,
+  onReject,
+  decisionPending,
+  canReject,
   deleteEntryMutation,
   onDeleteEntry,
-  canApprove,
+  approvalBlock,
   selfApproval,
   onApprove,
 }: {
   lock: WeekLock;
+  layout: 'mobile' | 'desktop';
   entries: TimeEntry[];
   isLoading: boolean;
   isError: boolean;
   error: unknown;
   onRetry: () => void;
-  rejectingId: string | null;
+  rejecting: boolean;
   rejectComment: string;
   setRejectComment: (value: string) => void;
-  setRejectingId: (value: string | null) => void;
-  rejectMutation: any;
+  onStartReject: () => void;
+  onCancelReject: () => void;
+  onReject: () => void;
+  decisionPending: boolean;
+  canReject: boolean;
   deleteEntryMutation: any;
   onDeleteEntry: (entry: TimeEntry) => void;
-  canApprove: boolean;
+  approvalBlock: ApprovalBlock | null;
   selfApproval: boolean;
   onApprove: () => void;
 }) {
@@ -420,14 +479,13 @@ function renderWeekDetails({
     );
   }
 
+  const back = `/approval?${approvalParams(lock)}`;
+  const commentId = `reject-comment-${layout}-${lock.id}`;
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <p className="font-semibold text-graphite-950">Tidrader för {lock.user?.name}</p>
-          <p className="text-sm text-graphite-500">Rätta datum, projekt, timmar eller ta bort felaktiga rader.</p>
-        </div>
-        <Link to={`/time-entry?date=${toDateInputValue(lock.weekStartDate)}&userId=${lock.userId}&return=/approval`} className="btn-secondary inline-flex">
+        <HelpHeading title={`Tidrader för ${lock.user?.name}`} help="Rätta datum, projekt eller timmar. Du kan också ta bort felaktiga rader." />
+        <Link to={`/time-entry?${new URLSearchParams({ date: toDateInputValue(lock.weekStartDate), userId: lock.userId, return: back })}`} className="btn-secondary inline-flex">
           <Plus className="h-4 w-4" />
           Lägg till tid
         </Link>
@@ -442,21 +500,22 @@ function renderWeekDetails({
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-semibold text-graphite-950">{format(parseDateOnlyLocal(entry.date), 'EEE d/M', { locale: sv })}</span>
-                  {!entry.projectId && <StatusBadge label="Saknar projekt" tone="yellow" />}
+                  {missingProject(entry) && <StatusBadge label="Saknar projekt" tone="yellow" />}
                   {!entry.activityId && <StatusBadge label="Saknar aktivitet" tone="red" />}
                 </div>
-                <p className="mt-1 truncate font-semibold text-graphite-950">{entry.project?.name || 'Intern tid'}</p>
+                <p className="mt-1 truncate font-semibold text-graphite-950">{entry.project?.name || (entry.activity?.category === 'ABSENCE' ? 'Frånvaro' : 'Intern tid')}</p>
                 <p className="text-sm text-graphite-500">{entry.activity?.name || 'Aktivitet saknas'} · {entry.note || 'Ingen kommentar'}</p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="mr-2 font-semibold text-graphite-950">{formatHours(entry.hours)}</span>
-                <Link to={`/time-entry?id=${entry.id}&return=/approval`} className="btn-secondary inline-flex">
+                <Link to={`/time-entry?${new URLSearchParams({ id: entry.id, return: back })}`} className="btn-secondary inline-flex">
                   <PencilLine className="h-4 w-4" />
                   Ändra
                 </Link>
-                <button type="button" onClick={() => onDeleteEntry(entry)} disabled={deleteEntryMutation.isPending} className="btn-danger inline-flex">
+                <button type="button" onClick={() => onDeleteEntry(entry)} disabled={deleteEntryMutation.isPending}
+                  className="btn-secondary inline-flex !text-rose-700 hover:!border-rose-200 hover:!bg-rose-50">
                   <Trash2 className="h-4 w-4" />
-                  Ta bort
+                  <span className="max-[375px]:sr-only">Ta bort</span>
                 </button>
               </div>
             </DataRow>
@@ -464,13 +523,13 @@ function renderWeekDetails({
         </DataList>
       )}
 
-      {rejectingId === lock.id ? (
+      {rejecting ? (
         <div className="border-y border-rose-200 bg-rose-50 p-3">
-          <label htmlFor={`reject-comment-${lock.id}`} className="label">Anledning till nekande</label>
-          <textarea id={`reject-comment-${lock.id}`} value={rejectComment} onChange={(event) => setRejectComment(event.target.value)} placeholder="Beskriv vad som behöver rättas" className="input" rows={2} />
+          <label htmlFor={commentId} className="label">Anledning till nekande</label>
+          <textarea id={commentId} value={rejectComment} onChange={(event) => setRejectComment(event.target.value)} placeholder="Beskriv vad som behöver rättas" className="input" rows={2} />
           <div className="mt-3 flex gap-2">
-            <button onClick={() => { setRejectingId(null); setRejectComment(''); }} className="btn-secondary flex-1">Avbryt</button>
-            <button onClick={() => rejectMutation.mutate({ id: lock.id, comment: rejectComment.trim() })} disabled={!rejectComment.trim() || rejectMutation.isPending} className="btn-danger flex-1">
+            <button type="button" onClick={onCancelReject} disabled={decisionPending} className="btn-secondary flex-1">Avbryt</button>
+            <button type="button" onClick={onReject} disabled={!canReject || !rejectComment.trim() || decisionPending} className="btn-danger flex-1">
               <XCircle className="h-4 w-4" />
               Neka vecka
             </button>
@@ -478,17 +537,18 @@ function renderWeekDetails({
         </div>
       ) : (
         <div className="flex flex-wrap gap-2">
-          <button type="button" onClick={onApprove} disabled={lock.isCompleteForApproval === false || !canApprove} className="btn-success" title={!canApprove ? 'Endast admin kan godkänna sin egen vecka' : lock.isCompleteForApproval === false ? 'Veckan saknar tid måndag-fredag' : selfApproval ? 'Godkänn din egen vecka. Självattesten loggas.' : 'Godkänn vecka'}>
+          <button type="button" onClick={onApprove} disabled={decisionPending || Boolean(approvalBlock)} className="btn-success"
+            title={approvalBlock?.reason || (selfApproval ? 'Godkänn din egen vecka. Självattesten loggas.' : 'Godkänn vecka')}>
             <CheckCircle className="h-4 w-4" />
-            {!canApprove ? 'Egen vecka' : selfApproval ? 'Godkänn egen vecka' : 'Godkänn vecka'}
+            {approvalBlock?.label || (selfApproval ? 'Godkänn egen vecka' : 'Godkänn vecka')}
           </button>
-          <button type="button" onClick={() => setRejectingId(lock.id)} className="btn-secondary">
+          <button type="button" onClick={onStartReject} disabled={decisionPending || !canReject} className="btn-secondary">
             <XCircle className="h-4 w-4" />
             Neka eller skicka tillbaka
           </button>
         </div>
       )}
-      {!canApprove && <p className="mt-2 text-sm leading-5 text-graphite-600">Endast admin kan attestera sin egen vecka.</p>}
+      {approvalBlock && <p className="mt-2 text-sm leading-5 text-graphite-600">{approvalBlock.reason}</p>}
     </div>
   );
 }
@@ -500,12 +560,13 @@ function getLockDeviations(lock: WeekLock, entries: TimeEntry[], hasDetails: boo
   if ((lock.totalHours || 0) > 50) deviations.push('Hög vecka');
   if (!hasDetails) return deviations;
 
+  if (!entries.length) return [...deviations, 'Inga tidrader att granska'];
   const dayTotals = new Map<string, number>();
   entries.forEach((entry) => {
     const key = toDateInputValue(entry.date);
     dayTotals.set(key, (dayTotals.get(key) || 0) + entry.hours);
     if (!entry.activityId) deviations.push('Saknar aktivitet');
-    if (!entry.projectId) deviations.push('Saknar projekt');
+    if (missingProject(entry)) deviations.push('Saknar projekt');
   });
   if (Array.from(dayTotals.values()).some((hours) => hours > 10)) deviations.push('Över 10 h/dag');
   if (Array.from(new Set(deviations)).length !== deviations.length) return Array.from(new Set(deviations));

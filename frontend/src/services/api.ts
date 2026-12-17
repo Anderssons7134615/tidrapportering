@@ -309,12 +309,15 @@ export const weekLocksApi = {
       method: 'POST',
       body: JSON.stringify({ weekStartDate }),
     }),
-  approve: (id: string) =>
-    fetchApi<WeekLock>(`/week-locks/${id}/approve`, { method: 'POST' }),
-  reject: (id: string, comment: string) =>
+  approve: (id: string, reviewedEntries: Pick<TimeEntry, 'id' | 'revision'>[]) =>
+    fetchApi<WeekLock>(`/week-locks/${id}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ reviewedEntries }),
+    }),
+  reject: (id: string, comment: string, reviewedEntries: Pick<TimeEntry, 'id' | 'revision'>[]) =>
     fetchApi<WeekLock>(`/week-locks/${id}/reject`, {
       method: 'POST',
-      body: JSON.stringify({ comment }),
+      body: JSON.stringify({ comment, reviewedEntries }),
     }),
   unlock: (id: string) => fetchApi<{ message: string }>(`/week-locks/${id}/unlock`, { method: 'POST' }),
 };

@@ -34,7 +34,16 @@ async function setup(t: TestContext) {
   const receipts = () => db.timeEntryWriteRequest.count({ where: { companyId: company.id } });
   const rows = () => db.timeEntry.count({ where: { userId: user.id } });
   const lock = () => db.weekLock.findFirstOrThrow({ where: { userId: user.id } });
-  return { actor, user, company, project, activity, input, service, app, receipts, rows, lock };
+  const review = async (id: string) => {
+    const week = await db.weekLock.findUniqueOrThrow({ where: { id } });
+    const details = await app.inject({ url: `/time/week/${week.weekStartDate.toISOString().slice(0, 10)}?userId=${week.userId}` });
+    assert.equal(details.statusCode, 200, details.body);
+    return { reviewedEntries: details.json().entries.map(({ id, revision }: { id: string; revision: number }) => ({ id, revision })) };
+  };
+  const approve = async (id: string, role = 'ADMIN') => app.inject({
+    method: 'POST', url: `/weeks/${id}/approve`, headers: { 'x-role': role }, payload: await review(id),
+  });
+  return { actor, user, company, project, activity, input, service, app, receipts, rows, lock, review, approve };
 }
 
 async function copyFixture(t: TestContext) {
@@ -299,22 +308,54 @@ test('time writes: approved, unlocked, edited week can be approved again; revisi
   const c = await setup(t);
   await c.service.vacation(c.actor, { weekStart: c.input.date, userId: c.user.id, hoursPerDay: 8, requestKey: randomUUID() });
   const lock = await c.lock(); const row = await db.timeEntry.findFirstOrThrow({ where: { userId: c.user.id } });
-  assert.equal((await c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/approve` })).statusCode, 200);
+  assert.equal((await c.approve(lock.id)).statusCode, 200);
   await assert.rejects(c.service.update(c.actor, row.id, { hours: 7 }, 1, randomUUID()), { code: 'REVISION_CONFLICT' });
   assert.equal((await c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/unlock` })).statusCode, 200);
   assert.equal((await c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/unlock` })).statusCode, 409);
   await c.service.update(c.actor, row.id, { hours: 7 }, 3, randomUUID());
   const entries = await db.timeEntry.findMany({ where: { userId: c.user.id } });
   assert.ok(entries.every(entry => entry.status === 'SUBMITTED' && entry.revision === 4));
-  assert.equal((await c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/approve` })).statusCode, 200);
+  assert.equal((await c.approve(lock.id)).statusCode, 200);
+});
+
+test('week decisions reject unseen changes, duplicated versions and old clients without altering the week', async t => {
+  const c = await setup(t);
+  const otherProject = await db.project.create({ data: { companyId: c.company.id, code: 'SECOND', name: 'TEST' } });
+  for (let day = 5; day < 10; day++) {
+    await c.service.create(c.actor, { ...c.input, date: new Date(Date.UTC(2026, 9, day)) }, randomUUID());
+  }
+  const lock = await c.lock();
+  const reviewed = await c.review(lock.id);
+  const url = `/weeks/${lock.id}`;
+  const decide = (action: 'approve' | 'reject', payload: object) => c.app.inject({
+    method: 'POST', url: url + '/' + action, payload: { ...payload, ...(action === 'reject' && { comment: 'TEST' }) },
+  });
+  const first = reviewed.reviewedEntries[0];
+  await c.service.update(c.actor, first.id, { projectId: otherProject.id }, first.revision, randomUUID());
+  const current = await c.review(lock.id);
+  for (const action of ['approve', 'reject'] as const) {
+    const stale = await decide(action, reviewed);
+    assert.equal(stale.statusCode, 409, stale.body);
+    assert.equal(stale.json().code, 'WEEK_REVIEW_CHANGED');
+    assert.equal((await decide(action, {})).statusCode, 428);
+    assert.equal((await decide(action, { reviewedEntries: current.reviewedEntries.slice(1) })).statusCode, 409);
+    assert.equal((await decide(action, { reviewedEntries: [current.reviewedEntries[1], ...current.reviewedEntries.slice(1)] })).statusCode, 409);
+    assert.equal((await decide(action, { reviewedEntries: [...current.reviewedEntries, { id: randomUUID(), revision: 1 }] })).statusCode, 409);
+  }
+  assert.equal((await c.lock()).status, 'SUBMITTED');
+  assert.equal(await db.auditLog.count({ where: { entityId: lock.id, action: { in: ['APPROVE', 'REJECT'] } } }), 0);
+  assert.equal(await db.timeEntry.count({ where: { userId: c.user.id, financialSnapshotCapturedAt: { not: null } } }), 0);
+  const accepted = await decide('approve', { reviewedEntries: current.reviewedEntries.reverse() });
+  assert.equal(accepted.statusCode, 200, accepted.body);
 });
 
 test('time writes: approve racing update preserves approved snapshots or returns conflict', async t => {
   const c = await setup(t);
   await c.service.vacation(c.actor, { weekStart: c.input.date, userId: c.user.id, hoursPerDay: 8, requestKey: randomUUID() });
   const lock = await c.lock(); const row = await db.timeEntry.findFirstOrThrow({ where: { userId: c.user.id } });
+  const payload = await c.review(lock.id);
   const [approval, edit] = await Promise.allSettled([
-    c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/approve` }),
+    c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/approve`, payload }),
     c.service.update(c.actor, row.id, { hours: 7 }, 1, randomUUID()),
   ]);
   assert.equal(approval.status, 'fulfilled');
@@ -323,8 +364,8 @@ test('time writes: approve racing update preserves approved snapshots or returns
   const current = await db.timeEntry.findUniqueOrThrow({ where: { id: row.id } });
   if (response.statusCode === 200) {
     assert.equal(current.status, 'APPROVED'); assert.ok(current.financialSnapshotCapturedAt);
-    // If the update completed first, approval must capture its new revision.
-    assert.equal(current.revision, edit.status === 'fulfilled' ? 3 : 2);
+    assert.equal(edit.status, 'rejected');
+    assert.equal(current.revision, 2);
   } else assert.equal(edit.status, 'fulfilled');
 });
 
@@ -332,9 +373,10 @@ test('time writes: approval and rejection racing never split a week or its finan
   const c = await setup(t);
   await c.service.vacation(c.actor, { weekStart: c.input.date, hoursPerDay: 8, requestKey: randomUUID() });
   const lock = await c.lock();
+  const payload = await c.review(lock.id);
   const responses = await Promise.all([
-    c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/approve` }),
-    c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/reject`, payload: { comment: 'TEST' } }),
+    c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/approve`, payload }),
+    c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/reject`, payload: { ...payload, comment: 'TEST' } }),
   ]);
   assert.equal(responses.filter(response => response.statusCode === 200).length, 1);
   for (const response of responses) assert.ok([200, 400, 409].includes(response.statusCode), response.body);
@@ -373,21 +415,21 @@ test('time writes: an unlocked week can be resubmitted and approved without edit
   const c = await setup(t);
   await c.service.vacation(c.actor, { weekStart: c.input.date, userId: c.user.id, hoursPerDay: 8, requestKey: randomUUID() });
   const lock = await c.lock();
-  assert.equal((await c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/approve` })).statusCode, 200);
+  assert.equal((await c.approve(lock.id)).statusCode, 200);
   assert.equal((await c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/unlock` })).statusCode, 200);
   const response = await c.app.inject({ method: 'POST', url: '/weeks/submit', payload: { weekStartDate: '2026-10-05' } });
   assert.equal(response.statusCode, 200, response.body);
   assert.equal(response.json().status, 'SUBMITTED');
   const entries = await db.timeEntry.findMany({ where: { userId: c.user.id } });
   assert.ok(entries.every(row => row.hours === 8 && row.revision === 4 && row.status === 'SUBMITTED'));
-  assert.equal((await c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/approve` })).statusCode, 200);
+  assert.equal((await c.approve(lock.id)).statusCode, 200);
 });
 
 test('incomplete week approval is opt-in for the owner and keeps role, state and empty-week guards', async t => {
   const c = await setup(t);
   const entry = await c.service.create(c.actor, c.input, randomUUID());
   const lock = await c.lock();
-  const approve = (id = lock.id, role = 'ADMIN') => c.app.inject({ method: 'POST', url: `/weeks/${id}/approve`, headers: { 'x-role': role } });
+  const approve = (id = lock.id, role = 'ADMIN') => c.approve(id, role);
   assert.equal((await approve()).statusCode, 400);
   for (const role of ['SUPERVISOR','EMPLOYEE','ACCOUNTANT']) {
     assert.equal((await c.app.inject({ method: 'PUT', url: `/users/${c.user.id}`, headers: { 'x-role': role }, payload: { allowIncompleteWeekApproval: true } })).statusCode, 403);
@@ -431,14 +473,52 @@ test('team summary keeps actual empty days without missing-time warnings for an 
   const url = '/time/week-summary/2026-10-05';
   const before = await c.app.inject({ url }); assert.equal(before.statusCode, 200, before.body);
   assert.equal(before.json().users[0].missingDays.length, 4);
+  assert.equal(before.json().totals.pendingUsers, 1, 'submitted weeks are pending even when missing time');
+  assert.equal(before.json().totals.deviationUsers, 0, 'missing time alone has its own filter');
   await c.app.inject({ method: 'PUT', url: `/users/${c.user.id}`, payload: { allowIncompleteWeekApproval: true } });
   const after = (await c.app.inject({ url })).json().users[0];
   assert.equal(after.allowIncompleteWeekApproval, true); assert.equal(after.days.length, 7); assert.equal(after.totalHours, 8);
   assert.equal(after.missingDays.length, 0); assert.equal(after.attentionStatus, 'PENDING');
   assert.ok(after.days.every((day: any) => !day.expected && !day.warnings.includes('Saknar tid')));
   await c.service.update(c.actor, (await db.timeEntry.findFirstOrThrow({ where: { userId: c.user.id } })).id, { hours: 11 }, 1, randomUUID());
-  const high = (await c.app.inject({ url })).json().users[0];
-  assert.ok(high.deviations.some((item: any) => item.type === 'Mer än 10 h'));
+  const high = (await c.app.inject({ url })).json();
+  assert.ok(high.users[0].deviations.some((item: any) => item.type === 'Mer än 10 h'));
+  assert.equal(high.totals.pendingUsers, 1);
+  assert.equal(high.totals.deviationUsers, 1);
+  await c.app.inject({ method: 'PUT', url: `/users/${c.user.id}`, payload: { allowIncompleteWeekApproval: false } });
+  const mixed = (await c.app.inject({ url })).json();
+  assert.equal(mixed.users[0].attentionStatus, 'MISSING');
+  assert.equal(mixed.totals.missingUsers, 1);
+  assert.equal(mixed.totals.pendingUsers, 1);
+  assert.equal(mixed.totals.deviationUsers, 1);
+  assert.equal(mixed.totals.needsActionUsers, 1);
+  const lock = await c.lock();
+  assert.equal((await c.app.inject({ method: 'POST', url: `/weeks/${lock.id}/reject`, payload: { ...await c.review(lock.id), comment: 'TEST' } })).statusCode, 200);
+  const rejected = (await c.app.inject({ url })).json();
+  assert.equal(rejected.users[0].attentionStatus, 'REJECTED');
+  assert.equal(rejected.totals.missingUsers, 1);
+  assert.equal(rejected.totals.pendingUsers, 0);
+  assert.equal(rejected.totals.deviationUsers, 1);
+});
+
+test('team summary keeps calendar dates in Stockholm and does not flag vacation as internal work', async t => {
+  const c = await setup(t);
+  const weekStart = new Date('2025-03-24');
+  await c.service.vacation(c.actor, { weekStart, userId: c.user.id, hoursPerDay: 8, requestKey: randomUUID() });
+  const url = '/time/week-summary/2025-03-24';
+  const summary = (await c.app.inject({ url })).json();
+  const person = summary.users[0];
+  assert.deepEqual(person.days.map((d: any) => d.date), [24, 25, 26, 27, 28, 29, 30].map(day => '2025-03-' + day));
+  assert.deepEqual(person.days.map((d: any) => d.hours), [8, 8, 8, 8, 8, 0, 0]);
+  assert.equal(person.projects[0].projectName, 'Frånvaro');
+  assert.equal(person.attentionStatus, 'PENDING');
+  assert.equal(summary.totals.deviationUsers, 0);
+  assert.equal(summary.totals.pendingUsers, 1);
+  assert.equal((await c.approve((await c.lock()).id)).statusCode, 200);
+  const approved = (await c.app.inject({ url })).json();
+  assert.equal(approved.totals.approvedUsers, 1);
+  assert.equal(approved.totals.pendingUsers, 0);
+  assert.equal(approved.totals.needsActionUsers, 0);
 });
 
 test('user week exception rolls back if its audit cannot be written', async t => {

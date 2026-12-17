@@ -492,6 +492,7 @@ export interface TeamWeekSummaryUser {
   entryCount: number;
   status: 'DRAFT' | 'SUBMITTED' | 'APPROVED' | 'REJECTED';
   attentionStatus: TeamWeekAttentionStatus;
+  hasDeviation?: boolean;
   needsAction: boolean;
   missingDays: string[];
   deviations: TeamWeekDeviation[];

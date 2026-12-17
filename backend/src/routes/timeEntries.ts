@@ -15,8 +15,10 @@ import { isAccountant } from '../lib/safety.js';
 import { toEmployeeTimeEntry } from '../lib/timeEntrySafety.js';
 import { createTimeEntryWriteService, timeEntryInputSchema, writeMetadataSchema, vacationInputSchema, copyDayInputSchema, TimeWriteError } from '../lib/timeEntryWrites.js';
 import {
+  addUtcDays,
   dateOnlySchema,
   endOfUtcDay,
+  getDateOnlyInTimeZone,
   getWeekEndUtc,
   getWeekStartUtc,
   parseDateOnly,
@@ -191,7 +193,7 @@ const timeEntryRoutes: FastifyPluginAsync = async (fastify) => {
           status: true,
           note: true,
           projectId: true,
-          activity: { select: { id: true, name: true, code: true } },
+          activity: { select: { id: true, name: true, code: true, category: true } },
           project: { select: { id: true, name: true, code: true } },
         },
       }),
@@ -232,14 +234,9 @@ const timeEntryRoutes: FastifyPluginAsync = async (fastify) => {
       entriesByUser.get(entry.userId)!.push(entry);
     }
 
-    const weekDays = Array.from({ length: 7 }, (_, index) => {
-      const date = new Date(startDate);
-      date.setDate(startDate.getDate() + index);
-      date.setHours(0, 0, 0, 0);
-      return date;
-    });
-    const today = new Date();
-    today.setHours(23, 59, 59, 999);
+    // Date-only keys are stored at UTC midnight. Local midnight can be the previous UTC day.
+    const weekDays = Array.from({ length: 7 }, (_, index) => addUtcDays(startDate, index));
+    const today = getDateOnlyInTimeZone();
 
     const summaries = users.map((u) => {
       const userEntries = entriesByUser.get(u.id) || [];
@@ -254,14 +251,14 @@ const timeEntryRoutes: FastifyPluginAsync = async (fastify) => {
       }>();
 
       for (const entry of userEntries) {
-        const isInternal = !entry.projectId;
-        const projectKey = isInternal ? 'INTERNAL' : entry.projectId!;
+        const isAbsence = entry.activity?.category === 'ABSENCE';
+        const projectKey = entry.projectId ?? (isAbsence ? 'ABSENCE' : 'INTERNAL');
 
         if (!projectMap.has(projectKey)) {
           projectMap.set(projectKey, {
-            projectId: isInternal ? null : entry.project?.id || entry.projectId,
-            projectName: isInternal ? 'Intern' : (entry.project?.name || 'Okänt projekt'),
-            projectCode: isInternal ? 'INTERN' : (entry.project?.code || '-'),
+            projectId: entry.projectId,
+            projectName: entry.projectId ? entry.project?.name || 'Okänt projekt' : isAbsence ? 'Frånvaro' : 'Intern',
+            projectCode: entry.projectId ? entry.project?.code || '-' : isAbsence ? 'FRÅNVARO' : 'INTERN',
             hours: 0,
             billableHours: 0,
           });
@@ -276,7 +273,7 @@ const timeEntryRoutes: FastifyPluginAsync = async (fastify) => {
 
       const totalHours = userEntries.reduce((sum, entry) => sum + entry.hours, 0);
       const billableHours = userEntries.reduce((sum, entry) => sum + (entry.billable ? entry.hours : 0), 0);
-      const internalHours = userEntries.reduce((sum, entry) => sum + (!entry.projectId ? entry.hours : 0), 0);
+      const internalHours = userEntries.reduce((sum, entry) => sum + (!entry.projectId && entry.activity?.category !== 'ABSENCE' ? entry.hours : 0), 0);
       const entriesByDate = new Map<string, typeof userEntries>();
 
       for (const entry of userEntries) {
@@ -337,7 +334,7 @@ const timeEntryRoutes: FastifyPluginAsync = async (fastify) => {
       const hasSubmittedWeek = lockStatus === 'SUBMITTED';
       const hasRejectedWeek = lockStatus === 'REJECTED';
       const hasMissingTime = missingDays.length > 0;
-      const hasDeviation = deviations.some((deviation) => deviation.type !== 'Intern tid');
+      const hasDeviation = deviations.some((deviation) => deviation.type !== 'Saknar tid');
       const needsAction = lockStatus !== 'APPROVED' && (hasSubmittedWeek || hasRejectedWeek || hasMissingTime || hasDeviation);
 
       let attentionStatus = 'OK';
@@ -357,6 +354,7 @@ const timeEntryRoutes: FastifyPluginAsync = async (fastify) => {
         entryCount: userEntries.length,
         status: lockStatus,
         attentionStatus,
+        hasDeviation,
         needsAction,
         missingDays,
         deviations,
@@ -374,9 +372,9 @@ const timeEntryRoutes: FastifyPluginAsync = async (fastify) => {
       totals: {
         totalHours: summaries.reduce((s, x) => s + x.totalHours, 0),
         billableHours: summaries.reduce((s, x) => s + x.billableHours, 0),
-        missingUsers: summaries.filter((x) => x.attentionStatus === 'MISSING').length,
-        pendingUsers: summaries.filter((x) => x.attentionStatus === 'PENDING').length,
-        deviationUsers: summaries.filter((x) => x.attentionStatus === 'DEVIATION').length,
+        missingUsers: summaries.filter((x) => x.missingDays.length > 0).length,
+        pendingUsers: summaries.filter((x) => x.status === 'SUBMITTED').length,
+        deviationUsers: summaries.filter((x) => x.status !== 'APPROVED' && (x.hasDeviation || x.status === 'REJECTED')).length,
         approvedUsers: summaries.filter((x) => x.attentionStatus === 'APPROVED').length,
         needsActionUsers: summaries.filter((x) => x.needsAction).length,
       },
