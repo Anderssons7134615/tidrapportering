@@ -1,9 +1,9 @@
 import { FastifyPluginAsync } from 'fastify';
 import ExcelJS from 'exceljs';
-import { prisma } from '../index.js';
+import { prisma } from '../lib/prisma.js';
 import { requireRoles } from '../lib/authorization.js';
 import { createCsvRow } from '../lib/csv.js';
-import { endOfUtcDay, getIsoWeekInfo, getWeekStartUtc, parseDateOnly } from '../lib/dateOnly.js';
+import { endOfUtcDay, getIsoWeekInfo, getWeekStartUtc, parseDateOnly, toDateKey } from '../lib/dateOnly.js';
 
 const requireReportViewer = requireRoles(['ADMIN', 'SUPERVISOR', 'ACCOUNTANT']);
 
@@ -266,22 +266,29 @@ const reportRoutes: FastifyPluginAsync = async (fastify) => {
     const range = parseReportRange(from, to);
     if (!range) return reply.status(400).send({ error: 'Ange en giltig period som YYYY-MM-DD där from inte är efter to' });
 
-    const where: any = {
-      date: {
-        gte: range.from,
-        lte: range.to,
-      },
-      status: 'APPROVED', // Endast attesterade
+    const scope = {
+      date: { gte: range.from, lte: range.to },
       user: { companyId: request.user.companyId },
+      ...(userId ? { userId } : {}),
     };
-
-    if (userId) where.userId = userId;
-
-    const entries = await prisma.timeEntry.findMany({
-      where,
+    const approved = prisma.timeEntry.findMany({
+      where: { ...scope, status: 'APPROVED' },
       select: reportTimeEntrySelect,
       orderBy: [{ user: { name: 'asc' } }, { date: 'asc' }],
     });
+
+    // Läs samma ögonblicksbild även om en vecka attesteras under kontrollen.
+    // Ekonomi och filerna ska bara läsa attesterade rader.
+    const includeReview = (request.user.role === 'ADMIN' || request.user.role === 'SUPERVISOR')
+      && (!format || format === 'json');
+    const unapprovedDays = () => prisma.timeEntry.groupBy({
+      by: ['userId', 'date', 'status'],
+      where: { ...scope, status: { not: 'APPROVED' } },
+      _sum: { hours: true },
+    });
+    const [entries, unapproved] = includeReview
+      ? await prisma.$transaction([approved, unapprovedDays()], { isolationLevel: 'RepeatableRead' })
+      : [await approved, undefined] as const;
 
     // Gruppera på användar-id så personer med samma visningsnamn inte blandas ihop.
     const grouped: Record<string, Record<string, { hours: number; activityName: string; activityCode: string; category: string; entries: typeof entries }>> = {};
@@ -398,6 +405,9 @@ const reportRoutes: FastifyPluginAsync = async (fastify) => {
     return {
       period: { from, to },
       entries,
+      unapprovedDays: unapproved?.map(({ userId, date, status, _sum }) => ({
+        userId, date: toDateKey(date), status, hours: _sum.hours ?? 0,
+      })),
       summary: grouped,
       summaryRows,
       totals: {

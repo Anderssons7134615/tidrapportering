@@ -5,7 +5,7 @@ import { JSDOM } from 'jsdom';
 import React from 'react';
 import { createServer } from 'vite';
 
-let writes, dom, vite, Users, Team, TimeEntry, WeekView, Approval, DashboardDetail, Layout, auth, offline, projectsApi, refreshTimeQueries, formatHours;
+let writes, dom, vite, Users, Team, TimeEntry, WeekView, Approval, Reports, DashboardDetail, Layout, auth, offline, projectsApi, refreshTimeQueries, formatHours;
 let render, cleanup, fireEvent, waitFor, within, act, QueryClient, QueryClientProvider, createMemoryRouter, RouterProvider;
 const clients = [], originalFetch = globalThis.fetch;
 const user = { id: 'u1', name: 'Testperson', companyId: 'c1', companyName: 'Testbolag', role: 'ADMIN', active: true };
@@ -31,6 +31,7 @@ before(async () => {
   ({ default: TimeEntry } = await vite.ssrLoadModule('/src/pages/TimeEntry.tsx'));
   ({ default: WeekView } = await vite.ssrLoadModule('/src/pages/WeekView.tsx'));
   ({ default: Approval } = await vite.ssrLoadModule('/src/pages/Approval.tsx'));
+  ({ default: Reports } = await vite.ssrLoadModule('/src/pages/Reports.tsx'));
   ({ default: DashboardDetail } = await vite.ssrLoadModule('/src/pages/DashboardDetail.tsx'));
   ({ projectsApi } = await vite.ssrLoadModule('/src/services/api.ts'));
   ({ default: Layout } = await vite.ssrLoadModule('/src/components/Layout.tsx'));
@@ -47,9 +48,9 @@ function client() {
   const instance = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity }, mutations: { retry: false, gcTime: 0 } } });
   clients.push(instance); return instance;
 }
-function setup(Component, { path = '/team-week?date=2026-10-05', routePath = '*', handler, shell = false, cache = client() } = {}) {
-  auth.useAuthStore.setState({ token: 'synthetic-test', user });
-  cache.setQueryData(['auth', 'me'], user);
+function setup(Component, { path = '/team-week?date=2026-10-05', routePath = '*', handler, shell = false, cache = client(), actor = user } = {}) {
+  auth.useAuthStore.setState({ token: 'synthetic-test', user: actor });
+  cache.setQueryData(['auth', 'me'], actor);
   globalThis.fetch = async (url, options = {}) => {
     const response = await handler?.(new URL(url, 'http://localhost'), options);
     assert.notEqual(response, undefined, `Unexpected test request: ${url}`);
@@ -68,6 +69,105 @@ test('quarter hours remain exact in shared labels', () => {
   assert.equal(formatHours(7.25), '7,25 h');
   assert.equal(formatHours(0.25), '0,25 h');
   assert.equal(formatHours(8), '8 h');
+});
+
+const reportPath = '/reports?from=2025-12-29&to=2026-01-06';
+const payrollPerson = { id: 'u2', name: 'Kim', email: 'kim@example.test', role: 'EMPLOYEE', active: true };
+const approvedTime = { id: 'e1', userId: 'u2', user: payrollPerson, date: '2025-12-29', hours: 7.25, activity };
+const pendingTime = { userId: 'u2', date: '2026-01-05', hours: 3.5, status: 'SUBMITTED' };
+
+test('payroll highlights partial approval, keeps export totals approved-only and links to the correct ISO week', async () => {
+  const { view, router } = setup(Reports, {
+    path: reportPath, actor: { ...user, role: 'SUPERVISOR' },
+    handler: url => url.pathname === '/api/users' ? [user, { ...payrollPerson, allowIncompleteWeekApproval: true }]
+      : { entries: [approvedTime], unapprovedDays: [pendingTime] },
+  });
+  const review = within(await view.findByRole('region', { name: 'Lönekontroll' }));
+  const row = within(review.getByRole('row', { name: /Kim/ }));
+  assert.ok(row.getByText('10,75 h'));
+  assert.ok(row.getByText('7,25 h'));
+  const link = row.getByRole('link', { name: /3,5 h väntar på attest.*Kim.*Vecka 2/ });
+  assert.equal(link.getAttribute('href'), '/week?date=2026-01-05&userId=u2');
+  const exports = within(view.getByRole('region', { name: 'Exportera granskat urval' }));
+  assert.ok(exports.getByText('7,25 h attesterat'));
+  assert.ok(exports.getByText('3,5 h saknar attest och ingår inte i filerna.'));
+  assert.equal(exports.getByRole('button', { name: 'Löne-Excel' }).disabled, false);
+  assert.equal(view.queryAllByText('Klar').length, 0);
+  fireEvent.change(view.getByRole('textbox', { name: /Filtrera visning/ }), { target: { value: 'Testperson' } });
+  assert.equal(review.queryAllByRole('row', { name: /Kim/ }).length, 0);
+  assert.ok(review.getByText('Ingen tid rapporterad'));
+  assert.ok(exports.getByText('7,25 h attesterat'));
+  assert.equal(router.state.location.search, reportPath.slice(8));
+});
+
+test('a selected person without any time can open either missing week and return to the same selection', async () => {
+  const queries = [];
+  const { view, router } = setup(Reports, {
+    path: reportPath,
+    handler: url => {
+      if (url.pathname === '/api/users') return [user, payrollPerson];
+      queries.push(url.searchParams.get('userId'));
+      return { entries: [], unapprovedDays: [] };
+    },
+  });
+  await view.findByRole('region', { name: 'Lönekontroll' });
+  fireEvent.change(view.getByRole('combobox', { name: 'Anställd' }), { target: { value: 'u2' } });
+  const button = await view.findByRole('button', { name: /Ingen tid rapporterad.*Kim.*2 veckor/ });
+  assert.equal(queries.at(-1), 'u2');
+  assert.equal(view.queryAllByRole('row', { name: /Testperson/ }).length, 0);
+  fireEvent.click(button);
+  const links = within(view.getByRole('region', { name: 'Lönekontroll' })).getAllByRole('link');
+  assert.match(links[0].textContent, /Vecka 1, 2026/);
+  assert.deepEqual(links.map(link => link.getAttribute('href')), ['/week?date=2025-12-29&userId=u2', '/week?date=2026-01-05&userId=u2']);
+  fireEvent.click(links[0]);
+  assert.equal(router.state.location.pathname, '/week');
+  await act(async () => { await router.navigate(-1); });
+  assert.equal(router.state.location.pathname + router.state.location.search, reportPath + '&userId=u2');
+  assert.equal(view.getByRole('combobox', { name: 'Anställd' }).value, 'u2');
+});
+
+test('payroll disambiguates names and refuses a mismatched selection instead of exporting the wrong person', async () => {
+  const second = { ...payrollPerson, id: 'u3', email: 'kim2@example.test' };
+  const { view } = setup(Reports, {
+    path: reportPath,
+    handler: url => url.pathname === '/api/users' ? [payrollPerson, second] : { entries: [approvedTime], unapprovedDays: [] },
+  });
+  const review = within(await view.findByRole('region', { name: 'Lönekontroll' }));
+  assert.ok(review.getByText('Kim (kim@example.test)'));
+  assert.ok(review.getByText('Kim (kim2@example.test)'));
+  const options = view.getAllByRole('option');
+  assert.deepEqual(options.map(option => option.textContent), ['Alla anställda', 'Kim (kim@example.test)', 'Kim (kim2@example.test)']);
+  fireEvent.change(view.getByRole('combobox', { name: 'Anställd' }), { target: { value: 'u3' } });
+  assert.ok(await view.findByRole('alert'));
+  assert.equal(view.queryAllByRole('button', { name: 'CSV' }).length, 0);
+});
+
+test('accounting only sees approved hours and never gets a link or an assertion about reporting', async () => {
+  const { view } = setup(Reports, {
+    path: reportPath, actor: { ...user, role: 'ACCOUNTANT' },
+    handler: url => url.pathname === '/api/users' ? [user, payrollPerson] : { entries: [approvedTime], unapprovedDays: [pendingTime] },
+  });
+  const review = within(await view.findByRole('region', { name: 'Lönekontroll' }));
+  assert.ok(review.getByText('Saknar attesterad tid'));
+  assert.ok(review.getByText('7,25 h'));
+  assert.equal(review.queryAllByText(/Rapporterat|väntar på attest|Ingen tid rapporterad|10,75 h|All rapporterad tid/).length, 0);
+  assert.equal(review.queryAllByRole('link').length, 0);
+  assert.equal(review.queryAllByRole('button').length, 0);
+  assert.equal(view.queryAllByText(/saknar attest och ingår inte/).length, 0);
+});
+
+test('a manager cannot mistake missing review data for a fully approved period or export before retrying', async () => {
+  let valid = false;
+  const { view } = setup(Reports, {
+    path: '/reports?from=2025-12-29&to=2025-12-29',
+    handler: url => url.pathname === '/api/users' ? [payrollPerson] : { entries: [approvedTime], unapprovedDays: valid ? [] : undefined },
+  });
+  assert.ok(await view.findByRole('alert'));
+  assert.equal(view.queryAllByRole('button', { name: 'Löne-Excel' }).length, 0);
+  valid = true;
+  fireEvent.click(view.getByRole('button', { name: 'Försök igen' }));
+  assert.ok(await view.findByText('All rapporterad tid attesterad'));
+  assert.equal(view.getByRole('button', { name: 'Löne-Excel' }).disabled, false);
 });
 
 test('time changes invalidate cached payroll, review details and every week; failed sync leaves project data fresh', async () => {

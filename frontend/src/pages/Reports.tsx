@@ -1,15 +1,20 @@
 import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router-dom';
 import { format } from 'date-fns';
 import { CalendarDays, Download, FileSpreadsheet, Search, Umbrella, Users } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { reportsApi, usersApi } from '../services/api';
+import { useAuthStore } from '../stores/authStore';
+import { PayrollReview } from '../components/PayrollReview';
 import { ReportsSkeleton } from '../components/ui/Skeleton';
 import { QueryError } from '../components/ui/QueryError';
-import { AppShell, Button, EmptyState, PageHeader, ReviewSummary, StatusBadge, Toolbar } from '../components/ui/design';
+import { AppShell, Button, EmptyState, PageHeader, StatusBadge, Toolbar } from '../components/ui/design';
 import { formatDate, formatHours } from '../utils/format';
 import { currentPayrollPeriod, latestClosedPayrollPeriod, previousClosedPayrollPeriod } from '../utils/payrollPeriod';
 import { getReportExportBlockReason } from '../utils/frontendGuards';
+import { payrollReview, type UnapprovedDay } from '../utils/payrollReview';
+import { todayInStockholm, validDateKey } from '../utils/timeLinks';
 
 type TimeKind = 'regular' | 'overtime' | 'vacation' | 'absence';
 
@@ -80,10 +85,16 @@ function downloadBlob(blob: Blob, filename: string) {
 }
 
 export default function Reports() {
+  const role = useAuthStore(state => state.user?.role);
+  const compare = role === 'ADMIN' || role === 'SUPERVISOR';
   const defaultPayrollPeriod = latestClosedPayrollPeriod();
-  const [fromDate, setFromDate] = useState(defaultPayrollPeriod.from);
-  const [toDate, setToDate] = useState(defaultPayrollPeriod.to);
-  const [selectedUserId, setSelectedUserId] = useState('');
+  const [params, setParams] = useSearchParams();
+  const fromDate = params.get('from') ?? defaultPayrollPeriod.from;
+  const toDate = params.get('to') ?? defaultPayrollPeriod.to;
+  const selectedUserId = params.get('userId') || '';
+  const validPeriod = validDateKey(fromDate) && validDateKey(toDate) && fromDate <= toDate;
+  const setSelection = ({ from = fromDate, to = toDate, userId = selectedUserId }) =>
+    setParams({ from, to, ...(userId ? { userId } : {}) }, { replace: true });
   const [search, setSearch] = useState('');
   const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [isExportingCsv, setIsExportingCsv] = useState(false);
@@ -93,24 +104,32 @@ export default function Reports() {
   const [backupToDate, setBackupToDate] = useState(format(new Date(new Date().getFullYear(), 11, 31), 'yyyy-MM-dd'));
 
   const {
-    data: users,
+    data: directory,
     isLoading: usersLoading,
     isFetching: usersFetching,
     isError: usersError,
     refetch: refetchUsers,
-  } = useQuery({ queryKey: ['users'], queryFn: usersApi.list });
-  const { data: reportData, isLoading, isFetching, isError, refetch } = useQuery<any>({
-    queryKey: ['report', 'payroll', fromDate, toDate, selectedUserId],
-    queryFn: () => reportsApi.salary(fromDate, toDate, selectedUserId || undefined),
-  });
+  } = useQuery({ queryKey: ['users'], queryFn: usersApi.list, staleTime: 0 });
+  const users = useMemo(() => {
+    if (!directory) return undefined;
+    const names = new Map<string, number>();
+    for (const user of directory) names.set(user.name, (names.get(user.name) ?? 0) + 1);
+    return directory.map(user => (names.get(user.name) ?? 0) > 1
+      ? { ...user, name: `${user.name} (${user.email})` }
+      : user);
+  }, [directory]);
+  const { data: reportData, isLoading, isFetching, isError, refetch } =
+    useQuery<{ entries: PayrollEntry[]; unapprovedDays?: UnapprovedDay[] } | PayrollEntry[]>({
+      queryKey: ['report', 'payroll', fromDate, toDate, selectedUserId, role],
+      queryFn: () => reportsApi.salary(fromDate, toDate, selectedUserId || undefined),
+      enabled: validPeriod,
+      staleTime: 0,
+    });
+  const unapproved = compare && !Array.isArray(reportData) ? reportData?.unapprovedDays : undefined;
+  const sourceEntries = Array.isArray(reportData) ? reportData : reportData?.entries;
 
   const payrollData = useMemo(() => {
-    const sourceEntries = Array.isArray(reportData?.entries)
-      ? reportData.entries
-      : Array.isArray(reportData)
-        ? reportData
-        : [];
-    const entries = (sourceEntries as PayrollEntry[]).slice().sort((a, b) => {
+    const entries = (Array.isArray(sourceEntries) ? sourceEntries : []).slice().sort((a, b) => {
       const userCompare = (a.user?.name || '').localeCompare(b.user?.name || '', 'sv');
       if (userCompare !== 0) return userCompare;
       return a.date.localeCompare(b.date);
@@ -192,7 +211,7 @@ export default function Reports() {
       absenceEntries: employees.flatMap((row) => row.absenceEntries.map((entry) => ({ ...entry, userName: row.userName }))),
       totals,
     };
-  }, [reportData]);
+  }, [sourceEntries]);
 
   const filteredEmployees = useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -204,20 +223,25 @@ export default function Reports() {
     });
   }, [payrollData.employees, search]);
 
-  const missingUsers = useMemo(() => {
-    if (selectedUserId) return [];
-    const reportedUserIds = new Set(payrollData.employees.map((row) => row.userId));
-    return (users || [])
-      .filter((user) => user.active && user.role !== 'ACCOUNTANT' && !reportedUserIds.has(user.id));
-  }, [payrollData.employees, selectedUserId, users]);
-
-  const vacationRows = payrollData.absenceEntries.filter((entry) => classifyActivity(entry.activity) === 'vacation').length;
-  const reviewHours = payrollData.totals.absenceHours + payrollData.totals.overtimeHours;
-  const filteredUserName = selectedUserId ? users?.find((user) => user.id === selectedUserId)?.name : '';
+  const today = todayInStockholm();
+  const review = useMemo(() => {
+    if (!users || !Array.isArray(sourceEntries) || (compare && !Array.isArray(unapproved))) return null;
+    const ids = new Set(users.map(user => user.id));
+    const included = (row: { userId: string }) => ids.has(row.userId) && (!selectedUserId || row.userId === selectedUserId);
+    if (!sourceEntries.every(included) || (unapproved && !unapproved.every(included))) return null;
+    return payrollReview({ users, approved: sourceEntries, unapproved, from: fromDate, to: toDate, selectedUserId, today });
+  }, [users, sourceEntries, compare, unapproved, fromDate, toDate, selectedUserId, today]);
+  const filteredUserName = users?.find(user => user.id === selectedUserId && user.role !== 'ACCOUNTANT')?.name;
+  const invalidUser = Boolean(selectedUserId && users && !filteredUserName);
+  const unapprovedHours = review && unapproved ? unapproved.reduce((sum, day) => sum + day.hours, 0) : 0;
+  const toReview = [
+    payrollData.totals.overtimeHours > 0 && `${formatHours(payrollData.totals.overtimeHours)} övertid`,
+    payrollData.totals.absenceHours > 0 && `${formatHours(payrollData.totals.absenceHours)} övrig frånvaro`,
+  ].filter(Boolean).join(' och ');
   const exportDisabledReason = getReportExportBlockReason({
     isFetching: isFetching || usersFetching,
     isError: isError || usersError,
-    hasReviewData: reportData != null && users != null,
+    hasReviewData: review !== null,
   });
 
   const setQuickPeriod = (period: 'closedPayroll' | 'currentPayroll' | 'previousPayroll') => {
@@ -227,8 +251,7 @@ export default function Reports() {
         : period === 'currentPayroll'
           ? currentPayrollPeriod()
           : previousClosedPayrollPeriod();
-    setFromDate(range.from);
-    setToDate(range.to);
+    setSelection(range);
   };
 
   const isQuickPeriodSelected = (period: 'closedPayroll' | 'currentPayroll' | 'previousPayroll') => {
@@ -296,7 +319,7 @@ export default function Reports() {
     <AppShell>
       <PageHeader
         title="Rapport för timmar"
-        description="Attesterat löne- och revisorsunderlag för vald period."
+        description="Kontrollera perioden före lönekörningen. Bara attesterad tid följer med i filerna."
       />
 
       <Toolbar className="grid grid-cols-1">
@@ -305,10 +328,11 @@ export default function Reports() {
             <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-graphite-400" />
             <input className="input pl-9" placeholder="Filtrera visning" aria-label="Filtrera visning på person, arbetsmoment eller kod" value={search} onChange={(event) => setSearch(event.target.value)} />
           </label>
-          <input type="date" value={fromDate} onChange={(event) => setFromDate(event.target.value)} className="input" aria-label="Från" />
-          <input type="date" value={toDate} onChange={(event) => setToDate(event.target.value)} className="input" aria-label="Till" />
-          <select value={selectedUserId} onChange={(event) => setSelectedUserId(event.target.value)} className="input" aria-label="Anställd">
+          <input type="date" value={fromDate} onChange={(event) => setSelection({ from: event.target.value })} className="input" aria-label="Från" />
+          <input type="date" value={toDate} onChange={(event) => setSelection({ to: event.target.value })} className="input" aria-label="Till" />
+          <select value={selectedUserId} onChange={(event) => setSelection({ userId: event.target.value })} className="input" aria-label="Anställd">
             <option value="">Alla anställda</option>
+            {invalidUser && <option value={selectedUserId}>Okänd medarbetare</option>}
             {users?.filter((user) => user.role !== 'ACCOUNTANT').map((user) => <option key={user.id} value={user.id}>{user.name}</option>)}
           </select>
         </div>
@@ -330,12 +354,18 @@ export default function Reports() {
         </div>
       </Toolbar>
 
-      {isLoading || usersLoading ? (
+      {!validPeriod ? (
+        <p role="alert">Ange en giltig period där från-datumet är före eller samma dag som till-datumet.</p>
+      ) : isLoading || usersLoading ? (
         <ReportsSkeleton />
-      ) : isError || usersError ? (
+      ) : invalidUser ? (
+        <p role="alert">Personen finns inte i listan. Välj en annan medarbetare eller alla anställda.</p>
+      ) : isError || usersError || !review ? (
         <QueryError
-          title={usersError ? 'Kunde inte kontrollera rapportens fullständighet' : 'Kunde inte hämta rapporten'}
-          description={usersError ? 'Användarlistan saknas, så det går inte att avgöra vem som saknar attesterad tid. Exporten är spärrad.' : undefined}
+          title="Kunde inte slutföra lönekontrollen"
+          description={usersError
+            ? 'Medarbetarlistan saknas. Läs in den igen före export.'
+            : 'Rapportunderlaget är ofullständigt. Läs in det igen före export.'}
           onRetry={() => {
             void refetch();
             void refetchUsers();
@@ -343,48 +373,28 @@ export default function Reports() {
         />
       ) : (
         <main className="space-y-7">
-          <section className="space-y-3 text-sm leading-7 text-graphite-700">
-            <h2 className="text-xl font-semibold text-graphite-950">Sammanfattning</h2>
-            <p>
-              Perioden <strong>{formatDate(fromDate)} till {formatDate(toDate)}</strong>
-              {filteredUserName ? <> för <strong>{filteredUserName}</strong></> : null}
-              {' '}innehåller <strong>{formatHours(payrollData.totals.totalHours)}</strong> attesterad tid för{' '}
-              <strong>{payrollData.employees.length}</strong> personer. Ordinarie tid är{' '}
-              <strong>{formatHours(payrollData.totals.regularHours)}</strong>, övertid är{' '}
-              <strong>{formatHours(payrollData.totals.overtimeHours)}</strong>, semester är{' '}
-              <strong>{formatHours(payrollData.totals.vacationHours)}</strong> och övrig frånvaro är{' '}
-              <strong>{formatHours(payrollData.totals.absenceHours)}</strong>.
-            </p>
-            <p>
-              Revisorsunderlaget hämtas med knappen <strong>Revisor</strong>. Excel och CSV använder samma period och personurval. Sökningen ovan filtrerar bara visningen på sidan.
-              {reviewHours > 0
-                ? <> Det finns <strong>{formatHours(reviewHours)}</strong> övertid eller frånvaro att granska innan export.</>
-                : <> Det finns ingen övertid eller frånvaro i urvalet.</>}
-            </p>
-            {missingUsers.length > 0 ? (
-              <p className="font-medium text-amber-900">
-                Saknar attesterad tid: {missingUsers.map((user) => user.name).join(', ')}.
-              </p>
-            ) : (
-              <p className="font-medium text-emerald-800">Alla aktiva användare i urvalet har attesterad tid, eller så är rapporten filtrerad på en person.</p>
-            )}
-          </section>
-
-          <ReviewSummary>
-            <div className="grid grid-cols-1 divide-y divide-graphite-200 text-sm leading-6 text-graphite-700 md:grid-cols-2 md:divide-x md:divide-y-0 xl:grid-cols-4">
-              <ReportLine label="Personer med tid" value={`${payrollData.employees.length} personer`} />
-              <ReportLine label="Saknar tid" value={`${missingUsers.length} personer`} warning={missingUsers.length > 0} />
-              <ReportLine label="Semester" value={`${formatHours(payrollData.totals.vacationHours)} på ${vacationRows} rader`} />
-              <ReportLine label="Granska före lön" value={reviewHours ? formatHours(reviewHours) : 'Inget särskilt'} warning={reviewHours > 0} />
-            </div>
-          </ReviewSummary>
+          <PayrollReview
+            key={`${fromDate}/${toDate}/${selectedUserId}`}
+            rows={review}
+            compare={compare}
+            search={search}
+            matches={new Set(filteredEmployees.map(row => row.userId))}
+          />
 
           <section className="space-y-3 border-y border-graphite-200 bg-white/80 px-4 py-4 sm:px-5" aria-labelledby="report-export-heading">
-            <div>
+            <div className="space-y-1 text-sm leading-6 text-graphite-700 [overflow-wrap:anywhere]">
               <h2 id="report-export-heading" className="text-lg font-semibold text-graphite-950">Exportera granskat urval</h2>
-              <p className="mt-1 text-sm leading-6 text-graphite-600">
-                Kontrollera perioden, antal personer, saknad tid och avvikelser ovan innan du skapar filen. Exporterna använder samma period och personurval som sammanfattningen.
+              <p>
+                {formatDate(fromDate)} till {formatDate(toDate)} · {filteredUserName || 'Alla anställda'} ·{' '}
+                <strong>{formatHours(payrollData.totals.totalHours)} attesterat</strong> för {payrollData.employees.length} {payrollData.employees.length === 1 ? 'person' : 'personer'}.
               </p>
+              <p>
+                Ordinarie tid {formatHours(payrollData.totals.regularHours)} · Semester {formatHours(payrollData.totals.vacationHours)}
+                {toReview && <> · <span className="font-semibold text-amber-900">Granska {toReview}</span></>}
+              </p>
+              {unapprovedHours > 0 && (
+                <p className="font-semibold text-amber-900">{formatHours(unapprovedHours)} saknar attest och ingår inte i filerna.</p>
+              )}
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <Button type="button" onClick={handleSalaryExcelExport} isLoading={isExportingExcel} disabledReason={exportDisabledReason}>
@@ -403,7 +413,7 @@ export default function Reports() {
           </section>
 
           <section className="space-y-3">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Users className="h-5 w-5 text-primary-600" />
               <h2 className="text-xl font-semibold text-graphite-950">Timmar per anställd</h2>
               <StatusBadge label="Endast attesterat" tone="green" />
@@ -509,15 +519,6 @@ export default function Reports() {
   );
 }
 
-function ReportLine({ label, value, warning = false }: { label: string; value: string; warning?: boolean }) {
-  return (
-    <p className="px-3 py-2">
-      <span className="font-semibold text-graphite-950">{label}:</span>{' '}
-      <span className={warning ? 'font-semibold text-amber-900' : 'text-graphite-700'}>{value}</span>
-    </p>
-  );
-}
-
 function EmployeeSection({ row }: { row: EmployeePayrollRow }) {
   const hasReview = row.overtimeHours > 0 || row.vacationHours > 0 || row.absenceHours > 0;
   return (
@@ -525,10 +526,10 @@ function EmployeeSection({ row }: { row: EmployeePayrollRow }) {
       <div className="flex flex-col gap-2 lg:flex-row lg:items-start lg:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-lg font-semibold text-graphite-950">{row.userName}</h3>
-            <StatusBadge label={hasReview ? 'Granska' : 'Klar'} tone={hasReview ? 'yellow' : 'green'} />
+            <h3 className="text-lg font-semibold text-graphite-950 [overflow-wrap:anywhere]">{row.userName}</h3>
+            {hasReview && <StatusBadge label="Granska" tone="yellow" />}
           </div>
-          {row.email && <p className="mt-1 text-sm text-graphite-500">{row.email}</p>}
+          {row.email && <p className="mt-1 text-sm text-graphite-500 [overflow-wrap:anywhere]">{row.email}</p>}
         </div>
         <p className="max-w-3xl text-sm leading-6 text-graphite-700 lg:text-right">
           Totalt <strong>{formatHours(row.totalHours)}</strong>. Ordinarie {formatHours(row.regularHours)},
