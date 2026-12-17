@@ -10,4 +10,7 @@ test('CSV cells escape quotes and spreadsheet formulas', () => {
 
 test('CSV rows use the configured delimiter for every cell', () => {
   assert.equal(createCsvRow(['Person', '8,5'], ';'), '"Person";"8,5"');
+  assert.equal(createCsvRow(['Person', '8,5'], ','), '"Person","8,5"');
+  assert.equal(createCsvRow(['Person', '8,5'], '\t'), '"Person"\t"8,5"');
+  assert.equal(createCsvRow(['Person', '8,5', 'Tid'], '\\t'), '"Person"\t"8,5"\t"Tid"');
 });

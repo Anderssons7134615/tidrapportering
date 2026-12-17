@@ -1,14 +1,14 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
-import { format } from 'date-fns';
-import { CalendarDays, Download, FileSpreadsheet, Search, Umbrella, Users } from 'lucide-react';
+import { CalendarDays, Download, FileSpreadsheet, Search, Umbrella, Users, X } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { reportsApi, usersApi } from '../services/api';
 import { useAuthStore } from '../stores/authStore';
 import { PayrollReview } from '../components/PayrollReview';
 import { ReportsSkeleton } from '../components/ui/Skeleton';
 import { QueryError } from '../components/ui/QueryError';
+import { HelpHeading } from '../components/ui/HelpHeading';
 import { AppShell, Button, EmptyState, PageHeader, StatusBadge, Toolbar } from '../components/ui/design';
 import { formatDate, formatHours } from '../utils/format';
 import { currentPayrollPeriod, latestClosedPayrollPeriod, previousClosedPayrollPeriod } from '../utils/payrollPeriod';
@@ -84,6 +84,15 @@ function downloadBlob(blob: Blob, filename: string) {
   window.URL.revokeObjectURL(url);
 }
 
+function ReportDate({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
+  return (
+    <label className="min-w-0">
+      <span className="label">{label}</span>
+      <input type="date" value={value} onChange={event => onChange(event.target.value)} className="input min-w-0 px-2" />
+    </label>
+  );
+}
+
 export default function Reports() {
   const role = useAuthStore(state => state.user?.role);
   const compare = role === 'ADMIN' || role === 'SUPERVISOR';
@@ -96,12 +105,15 @@ export default function Reports() {
   const setSelection = ({ from = fromDate, to = toDate, userId = selectedUserId }) =>
     setParams({ from, to, ...(userId ? { userId } : {}) }, { replace: true });
   const [search, setSearch] = useState('');
+  const searchInput = useRef<HTMLInputElement>(null);
   const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [isExportingCsv, setIsExportingCsv] = useState(false);
   const [isExportingAccountant, setIsExportingAccountant] = useState(false);
   const [isExportingBackup, setIsExportingBackup] = useState(false);
-  const [backupFromDate, setBackupFromDate] = useState(format(new Date(new Date().getFullYear(), 0, 1), 'yyyy-MM-dd'));
-  const [backupToDate, setBackupToDate] = useState(format(new Date(new Date().getFullYear(), 11, 31), 'yyyy-MM-dd'));
+  const today = todayInStockholm();
+  const [backupFromDate, setBackupFromDate] = useState(`${today.slice(0, 4)}-01-01`);
+  const [backupToDate, setBackupToDate] = useState(`${today.slice(0, 4)}-12-31`);
+  const validBackup = validDateKey(backupFromDate) && validDateKey(backupToDate) && backupFromDate <= backupToDate;
 
   const {
     data: directory,
@@ -205,25 +217,34 @@ export default function Reports() {
       { totalHours: 0, regularHours: 0, overtimeHours: 0, vacationHours: 0, absenceHours: 0 }
     );
 
-    return {
-      entries,
-      employees,
-      absenceEntries: employees.flatMap((row) => row.absenceEntries.map((entry) => ({ ...entry, userName: row.userName }))),
-      totals,
-    };
+    return { entries, employees, totals };
   }, [sourceEntries]);
 
-  const filteredEmployees = useMemo(() => {
-    const term = search.trim().toLowerCase();
-    if (!term) return payrollData.employees;
-    return payrollData.employees.filter((row) => {
-      return [row.userName, row.email, ...row.activities.map((activity) => activity.name), ...row.activities.map((activity) => activity.code)]
-        .filter(Boolean)
-        .some((value) => value!.toLowerCase().includes(term));
-    });
-  }, [payrollData.employees, search]);
+  // One person filter for the review, breakdown, absence and detail lists.
+  // Exports and their totals always use the selected period and employee above.
+  const term = search.trim().toLowerCase();
+  const { filteredEmployees, matches, visibleAbsences, visibleEntries } = useMemo(() => {
+    const matches = new Set<string>();
+    const contains = (value?: string) => value?.toLowerCase().includes(term);
+    if (term) {
+      for (const user of users || []) {
+        if (contains(user.name) || contains(user.email)) matches.add(user.id);
+      }
+      for (const row of payrollData.employees) {
+        if (contains(row.userName) || contains(row.email) || row.activities.some(item => contains(item.name) || contains(item.code))) {
+          matches.add(row.userId);
+        }
+      }
+    }
+    const filteredEmployees = term ? payrollData.employees.filter(row => matches.has(row.userId)) : payrollData.employees;
+    return {
+      matches,
+      filteredEmployees,
+      visibleEntries: term ? payrollData.entries.filter(entry => matches.has(entry.user?.id || entry.userId)) : payrollData.entries,
+      visibleAbsences: filteredEmployees.flatMap(row => row.absenceEntries.map(entry => ({ ...entry, userName: row.userName }))),
+    };
+  }, [payrollData, term, users]);
 
-  const today = todayInStockholm();
   const review = useMemo(() => {
     if (!users || !Array.isArray(sourceEntries) || (compare && !Array.isArray(unapproved))) return null;
     const ids = new Set(users.map(user => user.id));
@@ -319,22 +340,31 @@ export default function Reports() {
     <AppShell>
       <PageHeader
         title="Rapport för timmar"
-        help="Kontrollera perioden före lönekörningen. Bara attesterad tid följer med i filerna."
+        help="Välj period och anställd för exporten. Bara attesterad tid följer med i filerna. Sökningen visar alla rader för de personer som matchar."
       />
 
-      <Toolbar className="grid grid-cols-1">
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_154px_154px_minmax(0,1fr)] xl:grid-cols-[minmax(260px,1fr)_170px_170px_220px]">
-          <label className="relative block">
-            <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-graphite-400" />
-            <input className="input pl-9" placeholder="Filtrera visning" aria-label="Filtrera visning på person, arbetsmoment eller kod" value={search} onChange={(event) => setSearch(event.target.value)} />
+      <Toolbar className="grid grid-cols-1 border-t-0 px-0 pt-0 sm:px-0">
+        <div className="grid gap-3 min-[370px]:grid-cols-2 md:grid-cols-[154px_154px_minmax(0,1fr)_minmax(0,1fr)] xl:grid-cols-[170px_170px_220px_minmax(260px,1fr)]">
+          <ReportDate label="Från" value={fromDate} onChange={from => setSelection({ from })} />
+          <ReportDate label="Till" value={toDate} onChange={to => setSelection({ to })} />
+          <label className="min-w-0 min-[370px]:col-span-2 md:col-span-1">
+            <span className="label">Anställd</span>
+            <select value={selectedUserId} onChange={(event) => setSelection({ userId: event.target.value })} className="input" aria-label="Anställd">
+              <option value="">Alla anställda</option>
+              {invalidUser && <option value={selectedUserId}>Okänd medarbetare</option>}
+              {users?.filter(user => user.role !== 'ACCOUNTANT').map(user => <option key={user.id} value={user.id}>{user.name}</option>)}
+            </select>
           </label>
-          <input type="date" value={fromDate} onChange={(event) => setSelection({ from: event.target.value })} className="input" aria-label="Från" />
-          <input type="date" value={toDate} onChange={(event) => setSelection({ to: event.target.value })} className="input" aria-label="Till" />
-          <select value={selectedUserId} onChange={(event) => setSelection({ userId: event.target.value })} className="input" aria-label="Anställd">
-            <option value="">Alla anställda</option>
-            {invalidUser && <option value={selectedUserId}>Okänd medarbetare</option>}
-            {users?.filter((user) => user.role !== 'ACCOUNTANT').map((user) => <option key={user.id} value={user.id}>{user.name}</option>)}
-          </select>
+          <div className="min-w-0 min-[370px]:col-span-2 md:col-span-1">
+            <label htmlFor="report-search" className="label">Sök i rapporten</label>
+            <div className="relative">
+              <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-graphite-500" />
+              <input ref={searchInput} id="report-search" className={`input pl-9 ${search ? 'pr-12' : ''}`} placeholder="Namn, arbetsmoment eller kod"
+                aria-label="Sök i rapporten. Filtrera visning på person, arbetsmoment eller kod" value={search} onChange={event => setSearch(event.target.value)} />
+              {search && <button type="button" className="absolute right-0 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-lg text-graphite-600 hover:text-primary-800"
+                aria-label="Rensa sökning" onClick={() => { setSearch(''); searchInput.current?.focus(); }}><X size={17} aria-hidden="true" /></button>}
+            </div>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
@@ -372,13 +402,13 @@ export default function Reports() {
           }}
         />
       ) : (
-        <main className="space-y-7">
+        <div className="space-y-7">
           <PayrollReview
             key={`${fromDate}/${toDate}/${selectedUserId}`}
             rows={review}
             compare={compare}
             search={search}
-            matches={new Set(filteredEmployees.map(row => row.userId))}
+            matches={matches}
           />
 
           <section className="space-y-3 border-y border-graphite-200 bg-white/80 px-4 py-4 sm:px-5" aria-labelledby="report-export-heading">
@@ -435,11 +465,11 @@ export default function Reports() {
               <Umbrella className="h-5 w-5 text-sky-600" />
               <h2 className="text-xl font-semibold text-graphite-950">Semester och frånvaro</h2>
             </div>
-            {!payrollData.absenceEntries.length ? (
-              <p className="border-y border-graphite-200 bg-white/80 px-3 py-4 text-sm text-graphite-600">Ingen semester eller frånvaro finns i perioden.</p>
+            {!visibleAbsences.length ? (
+              <p className="border-y border-graphite-200 bg-white/80 px-3 py-4 text-sm text-graphite-600">{term ? 'Ingen semester eller frånvaro för personerna i sökningen.' : 'Ingen semester eller frånvaro finns i perioden.'}</p>
             ) : (
               <div className="border-y border-graphite-200 bg-white/90">
-                {payrollData.absenceEntries.map((entry: PayrollEntry & { userName?: string }) => (
+                {visibleAbsences.map(entry => (
                   <div key={entry.id} className="grid grid-cols-1 gap-2 border-b border-graphite-100 px-3 py-3 text-sm last:border-b-0 md:grid-cols-[160px_1fr_120px]">
                     <p className="font-semibold text-graphite-950">{formatDate(entry.date)}</p>
                     <p className="text-graphite-700">
@@ -458,8 +488,8 @@ export default function Reports() {
               <FileSpreadsheet className="h-5 w-5 text-emerald-600" />
               <h2 className="text-xl font-semibold text-graphite-950">Detaljrader till lön och revisor</h2>
             </div>
-            {!payrollData.entries.length ? (
-              <EmptyState title="Inga rader att visa" />
+            {!visibleEntries.length ? (
+              <EmptyState title={term ? 'Inga detaljrader matchar sökningen' : 'Inga rader att visa'} />
             ) : (
               <div className="overflow-x-auto border-y border-graphite-200 bg-white/90" role="region" aria-label="Detaljrader för lön och revisor" tabIndex={0}>
                 <table className="min-w-[980px] w-full text-sm">
@@ -475,7 +505,7 @@ export default function Reports() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-graphite-100">
-                    {payrollData.entries.map((entry) => {
+                    {visibleEntries.map((entry) => {
                       const kind = classifyActivity(entry.activity);
                       return (
                         <tr key={entry.id} className="align-top hover:bg-primary-50/60">
@@ -488,7 +518,7 @@ export default function Reports() {
                           </td>
                           <td className="whitespace-nowrap px-3 py-2 text-right font-semibold">{formatHours(entry.hours)}</td>
                           <td className="px-3 py-2">
-                            <p className="font-medium text-graphite-900">{entry.project?.code || 'Intern'}</p>
+                            <p className="font-medium text-graphite-900">{entry.project?.code || (kind === 'absence' || kind === 'vacation' ? '–' : 'Intern')}</p>
                             {entry.project?.name && <p className="text-xs text-graphite-500">{entry.project.name}</p>}
                           </td>
                           <td className="px-3 py-2 text-graphite-600">{entry.note || '-'}</td>
@@ -502,18 +532,20 @@ export default function Reports() {
           </section>
 
           <section className="border-t border-graphite-200 pt-4">
-            <h2 className="text-xl font-semibold text-graphite-950">Excel-backup</h2>
-            <p className="mt-1 text-sm leading-6 text-graphite-600">Backupen laddar ner alla attesterade tidrader inom vald backup-period.</p>
-            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-[170px_170px_220px]">
-              <input type="date" value={backupFromDate} onChange={(event) => setBackupFromDate(event.target.value)} className="input" aria-label="Backup från" />
-              <input type="date" value={backupToDate} onChange={(event) => setBackupToDate(event.target.value)} className="input" aria-label="Backup till" />
-              <Button type="button" variant="secondary" onClick={handleExcelBackupExport} isLoading={isExportingBackup}>
+            <HelpHeading title="Excel-backup" className="text-xl font-semibold text-graphite-950"
+              help="Backupen innehåller alla attesterade tidrader för den valda backupperioden, oavsett sökning och val av anställd ovan." />
+            <div className="mt-3 grid items-end gap-3 min-[370px]:grid-cols-2 sm:grid-cols-[170px_170px_220px]">
+              <ReportDate label="Backup från" value={backupFromDate} onChange={setBackupFromDate} />
+              <ReportDate label="Backup till" value={backupToDate} onChange={setBackupToDate} />
+              <Button type="button" variant="secondary" className="min-[370px]:col-span-2 sm:col-span-1"
+                disabledReason={validBackup ? null : 'Välj ett startdatum som är samma dag som eller före slutdatumet.'}
+                onClick={handleExcelBackupExport} isLoading={isExportingBackup}>
                 <Download className="h-4 w-4" />
                 Ladda ner backup
               </Button>
             </div>
           </section>
-        </main>
+        </div>
       )}
     </AppShell>
   );

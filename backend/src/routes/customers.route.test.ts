@@ -35,3 +35,45 @@ test('admin can still read a customer with projects', async () => {
   assert.equal(response.json().name, 'Kund');
   await app.close();
 });
+
+test('only active planned or ongoing projects in this company prevent customer deactivation', async t => {
+  const customer = { id: 'customer-1', companyId: 'company-a', name: 'Kund', active: true };
+  const projects = [
+    { ...customer, status: 'PLANNED', active: false },
+    { ...customer, status: 'ONGOING', active: false },
+    { ...customer, status: 'COMPLETED' },
+    { ...customer, status: 'ONGOING', companyId: 'company-b' },
+    { ...customer, status: 'PLANNED' },
+  ];
+  let updates = 0, audits = 0, queries = 0;
+  const app = await appWith({
+    customer: {
+      findUnique: async ({ where }: any) => where.id === customer.id ? customer : { ...customer, companyId: 'other' },
+      update: async (args: unknown) => {
+        assert.deepEqual(args, { where: { id: customer.id }, data: { active: false } });
+        updates++;
+      },
+    },
+    project: { count: async ({ where }: any) => {
+      queries++;
+      return projects.filter(row => row.id === where.customerId &&
+        (!where.companyId || row.companyId === where.companyId) &&
+        (where.active == null || row.active === where.active) && where.status.in.includes(row.status)).length;
+    } },
+    auditLog: { create: async () => { audits++; } },
+  });
+  t.after(() => app.close());
+  const deactivate = (id = customer.id, role = 'ADMIN') => app.inject({ method: 'DELETE', url: '/api/customers/' + id, headers: { 'x-test-role': role } });
+  assert.equal((await deactivate(customer.id, 'ACCOUNTANT')).statusCode, 403);
+  assert.equal((await deactivate('foreign')).statusCode, 404);
+  assert.equal(queries, 0);
+  assert.equal((await deactivate()).statusCode, 400);
+  projects[4].status = 'ONGOING';
+  assert.equal((await deactivate()).statusCode, 400);
+  assert.equal(updates, 0);
+  assert.equal(audits, 0);
+  projects[4].active = false;
+  assert.equal((await deactivate()).statusCode, 200);
+  assert.equal(updates, 1);
+  assert.equal(audits, 1);
+});

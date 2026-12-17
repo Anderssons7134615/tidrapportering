@@ -100,6 +100,48 @@ test('payroll highlights partial approval, keeps export totals approved-only and
   assert.equal(router.state.location.search, reportPath.slice(8));
 });
 
+test('payroll search keeps detail rows and absence notes with the matching people without changing the export', async () => {
+  const absence = { id: 'sem', code: 'SEM', name: 'Semester', category: 'ABSENCE' };
+  const entries = [
+    { ...approvedTime, note: 'Montage hos kund' },
+    { ...approvedTime, id: 'e2', activity: absence, note: 'Kims ledighet', hours: 2 },
+    { ...approvedTime, id: 'e3', user, userId: user.id, activity: { ...absence, name: 'Sjuk', code: 'SJ' }, note: 'Annan frånvaro', hours: 1 },
+  ];
+  const { view, router } = setup(Reports, {
+    path: reportPath, handler: url => url.pathname === '/api/users' ? [user, payrollPerson] : { entries, unapprovedDays: [] },
+  });
+  const table = () => within(view.getByRole('region', { name: 'Detaljrader för lön och revisor' }));
+  const exports = await view.findByRole('region', { name: 'Exportera granskat urval' });
+  const original = exports.textContent;
+  const search = view.getByRole('textbox', { name: /Filtrera visning/ });
+  assert.equal(table().getAllByRole('row').length, 4);
+  assert.equal(view.getAllByText(/Annan frånvaro/).length, 2);
+  for (const term of ['kim', '  sEm  ']) {
+    fireEvent.change(search, { target: { value: term } });
+    assert.equal(table().getAllByRole('row').length, 3);
+    assert.ok(table().getByText('Montage hos kund'));
+    assert.equal(view.getAllByText(/Kims ledighet/).length, 2);
+    assert.equal(view.queryAllByText(/Annan frånvaro/).length, 0);
+    assert.equal(exports.textContent, original);
+  }
+  fireEvent.change(search, { target: { value: 'ingen medarbetare' } });
+  assert.equal(view.queryAllByText(/Kims ledighet|Annan frånvaro|Montage hos kund/).length, 0);
+  assert.equal(view.queryAllByRole('region', { name: 'Detaljrader för lön och revisor' }).length, 0);
+  assert.equal(exports.textContent, original);
+  assert.equal(router.state.location.search, reportPath.slice(8));
+  fireEvent.click(view.getByRole('button', { name: 'Rensa sökning' }));
+  assert.equal(document.activeElement === search, true);
+  assert.equal(table().getAllByRole('row').length, 4);
+  const backup = view.getByRole('button', { name: 'Ladda ner backup' });
+  fireEvent.change(view.getByLabelText('Backup från'), { target: { value: '2026-10-21' } });
+  fireEvent.change(view.getByLabelText('Backup till'), { target: { value: '2026-10-20' } });
+  assert.equal(backup.disabled, true);
+  assert.match(document.getElementById(backup.getAttribute('aria-describedby')).textContent, /startdatum/);
+  fireEvent.change(view.getByLabelText('Backup till'), { target: { value: '2026-10-21' } });
+  assert.equal(backup.disabled, false);
+  assert.equal(exports.textContent, original);
+});
+
 test('a selected person without any time can open either missing week and return to the same selection', async () => {
   const queries = [];
   const { view, router } = setup(Reports, {

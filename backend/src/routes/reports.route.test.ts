@@ -92,6 +92,17 @@ test('accountants only read approved payroll, employees and invalid dates cannot
   assert.equal(reviewQueries.length, 0);
 });
 
+test('payroll CSV uses actual tab separators for the saved Tab setting', async t => {
+  const { read } = await setup(t);
+  (prisma.settings as any).findUnique = async () => ({ csvDelimiter: '\\t' });
+  const response = await read('ADMIN', '/salary?' + period + '&format=csv');
+  assert.equal(response.statusCode, 200);
+  const [header, row] = response.body.trim().split('\n');
+  assert.ok(header.includes('\t'));
+  assert.equal(header.split('\t').length, row.split('\t').length);
+  assert.equal(response.body.includes('\\t'), false);
+});
+
 test('payroll CSV, Excel and accountant files never fetch unapproved time', async t => {
   const { read, approvedQueries, reviewQueries } = await setup(t);
   for (const endpoint of ['salary', 'accountant']) {

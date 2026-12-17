@@ -47,6 +47,31 @@ function localStorageSentinel() {
   window.localStorage.setItem('pending-offline-test', 'preserve-me');
 }
 
+test('opening another page starts at the top while filters, anchors and browser history keep their scroll position', async t => {
+  const { act } = await import('@testing-library/react');
+  const router = createMemoryRouter(appRoutes(React.createElement('main')), { initialEntries: ['/reports'] });
+  routers.push(router);
+  const scrolled = [];
+  t.mock.method(window, 'scrollTo', (...args) => scrolled.push(args));
+  const previous = window.scrollY;
+  window.scrollY = 750;
+  t.after(() => { window.scrollY = previous; });
+  render(React.createElement(RouterProvider, { router }));
+  const go = async (target, options) => act(async () => { await router.navigate(target, options); });
+  await go('/reports?userId=1', { replace: true });
+  assert.equal(scrolled.length, 0);
+  await go('/week');
+  assert.deepEqual(scrolled, [[0, 0]]);
+  await go('/week?date=2026-10-05');
+  await go(-1);
+  await go(-1);
+  await go('/reports?userId=2');
+  await go('/team-week#row');
+  assert.equal(scrolled.length, 1);
+  await go('/approval?date=2026-10-05&userId=2', { replace: true });
+  assert.equal(scrolled.length, 2);
+});
+
 test('production router uses the tested root routes', async () => {
   const main = await readFile(new URL('../src/main.tsx', import.meta.url), 'utf8');
   assert.match(main, /createBrowserRouter\(appRoutes\(<App \/>\)\)/);

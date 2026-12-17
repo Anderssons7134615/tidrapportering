@@ -151,7 +151,7 @@ export function createCustomerRoutes(db: typeof prisma = prisma): FastifyPluginA
 
     // Kontrollera att inga aktiva projekt finns
     const activeProjects = await db.project.count({
-      where: { customerId: id, status: { in: ['PLANNED', 'ONGOING'] } },
+      where: { companyId: request.user.companyId, customerId: id, active: true, status: { in: ['PLANNED', 'ONGOING'] } },
     });
 
     if (activeProjects > 0) {

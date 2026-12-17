@@ -106,9 +106,8 @@ function ReviewRow({ row, compare }: { row: PayrollReviewRow; compare: boolean }
 export function PayrollReview({ rows, compare, search, matches }: {
   rows: PayrollReviewRow[]; compare: boolean; search: string; matches: Set<string>;
 }) {
-  const term = search.trim().toLowerCase();
-  const visible = term ? rows.filter(({ user }) =>
-    matches.has(user.id) || [user.name, user.email].some(value => value?.toLowerCase().includes(term))) : rows;
+  const term = search.trim();
+  const visible = term ? rows.filter(({ user }) => matches.has(user.id)) : rows;
   const count = rows.filter(row => row.needsReview).length;
   return (
     <section aria-labelledby="payroll-review-heading" className="space-y-3 text-sm text-graphite-700">

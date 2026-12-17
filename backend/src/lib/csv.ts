@@ -7,5 +7,6 @@ export function escapeCsvCell(value: unknown): string {
 }
 
 export function createCsvRow(values: unknown[], delimiter: string): string {
-  return values.map(escapeCsvCell).join(delimiter);
+  // The Tab setting is stored as the two characters \ and t.
+  return values.map(escapeCsvCell).join(delimiter === '\\t' ? '\t' : delimiter);
 }
