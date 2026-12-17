@@ -12,6 +12,7 @@ import { useAuthStore } from './stores/authStore';
 import AppErrorBoundary from './components/AppErrorBoundary';
 import { appRoutes } from './appRoutes';
 import './index.css';
+import './workspaceMotion.css';
 
 const APP_UPDATE_EVENT = 'tidapp:update-ready';
 let updateAvailable = false;

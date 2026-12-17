@@ -8,6 +8,7 @@ import { disablePushNotifications, enablePushNotifications, getPushStatus } from
 import { SettingsSkeleton } from '../components/ui/Skeleton';
 import { QueryError } from '../components/ui/QueryError';
 import { AppShell, PageHeader } from '../components/ui/design';
+import { HelpHeading } from '../components/ui/HelpHeading';
 
 export default function Settings() {
   const queryClient = useQueryClient();
@@ -147,11 +148,11 @@ export default function Settings() {
     <AppShell>
       <PageHeader
         title="Inställningar"
-        description="Hantera konto, företag och notiser på ett sätt som fungerar lika bra i mobilen som på datorn."
+        help="Här hanterar du ditt konto och dina notiser. Administratörer kan också ändra företagets inställningar."
         action={
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <div className="flex flex-wrap gap-2">
             <div className="chip justify-center">{user?.role === 'ADMIN' ? 'Admin' : user?.role === 'SUPERVISOR' ? 'Arbetsledare' : user?.role === 'ACCOUNTANT' ? 'Lön och ekonomi' : 'Medarbetare'}</div>
-            <div className="chip justify-center">Notiser på {pushSubscriptions.length} enhet(er)</div>
+            <div className="chip justify-center">Notiser på {pushSubscriptions.length} {pushSubscriptions.length === 1 ? 'enhet' : 'enheter'}</div>
           </div>
         }
       />
@@ -163,10 +164,7 @@ export default function Settings() {
               <div className="rounded-lg bg-graphite-100 p-3 text-graphite-700">
                 <Lock className="h-5 w-5" />
               </div>
-              <div>
-                <h2 className="section-title">Säkerhet</h2>
-                <p className="text-sm text-slate-500">Byt lösenord utan att lämna sidan.</p>
-              </div>
+              <HelpHeading title="Säkerhet" help="Byt lösenord utan att lämna sidan." />
             </div>
 
             <form onSubmit={handlePasswordSubmit} className="space-y-4">
@@ -196,10 +194,7 @@ export default function Settings() {
                 <div className="rounded-lg bg-sky-100 p-3 text-sky-700">
                   <Building className="h-5 w-5" />
                 </div>
-                <div>
-                  <h2 className="section-title">Företagsinställningar</h2>
-                  <p className="text-sm text-slate-500">Grundvärden för export, påminnelser och bolagsnamn.</p>
-                </div>
+                <HelpHeading title="Företaget" help="Grundvärden för export, påminnelser och bolagsnamn." />
               </div>
 
               <form onSubmit={handleSettingsSubmit} className="space-y-4">
@@ -254,10 +249,7 @@ export default function Settings() {
               <div className="rounded-lg bg-amber-100 p-3 text-amber-700">
                 <Bell className="h-5 w-5" />
               </div>
-              <div>
-                <h2 className="section-title">Push-notiser</h2>
-                <p className="text-sm text-slate-500">Se status och hantera registrerade enheter.</p>
-              </div>
+              <HelpHeading title="Push-notiser" help="Se status och hantera registrerade enheter." />
             </div>
 
             {isPushLoading ? (
@@ -328,10 +320,7 @@ export default function Settings() {
               <div className="rounded-lg bg-graphite-100 p-3 text-graphite-700">
                 <SettingsIcon className="h-5 w-5" />
               </div>
-              <div>
-                <h2 className="section-title">Om appen</h2>
-                <p className="text-sm text-slate-500">En snabb översikt över ditt konto.</p>
-              </div>
+              <HelpHeading title="Om appen" help="Här hittar du en översikt över ditt konto." />
             </div>
 
             <div className="space-y-3 text-sm text-slate-600">

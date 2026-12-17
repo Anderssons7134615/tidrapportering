@@ -3,6 +3,8 @@ import { Link } from 'react-router-dom';
 import { format } from 'date-fns';
 import { AlertCircle, ArrowRight, CheckCircle2, ChevronDown } from 'lucide-react';
 import { formatHours, parseDateOnlyLocal } from '../utils/format';
+import { IdentityMark } from './ui/IdentityMark';
+import { HelpHeading } from './ui/HelpHeading';
 import type { OpenTime, PayrollReviewRow, ReviewWeek } from '../utils/payrollReview';
 
 function reasons(open: OpenTime, missingDays: number) {
@@ -19,7 +21,7 @@ function weekLink(row: PayrollReviewRow, week: ReviewWeek) {
   return `/week?${new URLSearchParams({ date: week.start, userId: row.user.id })}`;
 }
 
-const actionStyle = 'flex min-h-11 w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded py-1 text-left hover:bg-graphite-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600';
+const actionStyle = 'payroll-action flex min-h-11 w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded py-1 text-left hover:bg-graphite-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600';
 const linkStyle = 'inline-flex items-center gap-1 font-semibold text-primary-800 underline underline-offset-4';
 
 function ReviewRow({ row, compare }: { row: PayrollReviewRow; compare: boolean }) {
@@ -39,12 +41,17 @@ function ReviewRow({ row, compare }: { row: PayrollReviewRow; compare: boolean }
   );
   return (
     <tbody className="block border-b border-graphite-200 bg-white lg:table-row-group">
-      <tr className="grid grid-cols-2 items-center gap-2 px-3 py-3 lg:table-row">
+      <tr className="payroll-person grid grid-cols-2 items-center gap-2 px-3 py-3 lg:table-row">
         <th scope="row" className="col-span-2 text-left font-semibold text-graphite-950 [overflow-wrap:anywhere] lg:px-3 lg:py-3">
-          {user.name}
-          {!user.active && <span className="block text-xs font-normal text-graphite-600">Inaktiv</span>}
-          {compare && user.active && user.allowIncompleteWeekApproval &&
-            <span className="block text-xs font-normal text-graphite-600">Full vecka krävs inte</span>}
+          <span className="flex items-center gap-2.5">
+            <IdentityMark name={user.name} identity={user.id} person />
+            <span>
+              {user.name}
+              {!user.active && <span className="block text-xs font-normal text-graphite-600">Inaktiv</span>}
+              {compare && user.active && user.allowIncompleteWeekApproval &&
+                <span className="block text-xs font-normal text-graphite-600">Full vecka krävs inte</span>}
+            </span>
+          </span>
         </th>
         {compare && <td className="tabular-nums lg:px-3 lg:text-right">
           <span className="block text-xs text-graphite-600 lg:hidden">Rapporterat</span>
@@ -106,16 +113,15 @@ export function PayrollReview({ rows, compare, search, matches }: {
   return (
     <section aria-labelledby="payroll-review-heading" className="space-y-3 text-sm text-graphite-700">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="payroll-review-heading" className="text-xl font-semibold text-graphite-950">Lönekontroll</h2>
+        <HelpHeading id="payroll-review-heading" className="text-xl font-semibold tracking-tight text-graphite-950"
+          title="Lönekontroll" help={compare ? 'Kontrollen jämför registrerad och attesterad tid. Passerade vardagar utan tid visas för den som ska rapportera hela veckor.' : undefined} />
         {rows.length > 0 && (
           <span className={`font-semibold ${count ? 'text-amber-900' : 'text-graphite-700'}`}>
             {count} av {rows.length} {compare ? 'att följa upp' : 'saknar attesterad tid'}
           </span>
         )}
       </div>
-      <p>{compare
-        ? 'Kontrollen jämför registrerad och attesterad tid. Passerade vardagar utan tid visas för den som ska rapportera hela veckor.'
-        : 'Din ekonomibehörighet visar bara attesterad tid. Ej attesterade timmar och veckor visas för administratörer och arbetsledare.'}</p>
+      {!compare && <p>Din ekonomibehörighet visar bara attesterad tid.</p>}
       {term && <p role="status" className="font-medium">Visar {visible.length} av {rows.length}. Sökningen påverkar inte summeringen eller exporten.</p>}
       {visible.length ? (
         <table className="block w-full border-t border-graphite-200 text-left lg:table lg:table-fixed" aria-label="Lönekontroll per medarbetare">

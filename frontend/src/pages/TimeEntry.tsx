@@ -511,13 +511,18 @@ function TimeEntryForm() {
 
             <FormField label="Antal timmar" group>
               <div className="grid grid-cols-[1fr_auto_auto] gap-2 sm:gap-3">
-                <input aria-label="Antal timmar" className="input min-h-[48px] text-lg font-semibold sm:text-xl" inputMode="decimal" value={hours} onChange={(event) => setHours(event.target.value)} placeholder="7,5" />
+                <input aria-label="Antal timmar" className="input min-h-[48px] text-lg font-semibold sm:text-xl" inputMode="decimal" value={hours} onChange={(event) => setHours(event.target.value)} placeholder="Timmar" />
                 <button type="button" className="btn-secondary shrink-0 px-3" onClick={() => adjustHours(-0.5)}>-0,5</button>
                 <button type="button" className="btn-secondary shrink-0 px-3" onClick={() => adjustHours(0.5)}>+0,5</button>
               </div>
               <div className="mt-2 grid grid-cols-4 gap-2">
                 {[2, 4, 7.5, 8].map((preset) => (
-                  <button key={preset} type="button" onClick={() => setHours(String(preset).replace('.', ','))} className="choice-tile py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600">{String(preset).replace('.', ',')} h</button>
+                  <button key={preset} type="button" onClick={() => setHours(String(preset).replace('.', ','))}
+                    aria-pressed={hoursNumber === preset}
+                    className="choice-tile hour-preset py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600">
+                    {hoursNumber === preset && <Check size={15} aria-hidden="true" />}
+                    {String(preset).replace('.', ',')} h
+                  </button>
                 ))}
               </div>
             </FormField>

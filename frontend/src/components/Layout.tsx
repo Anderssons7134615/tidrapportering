@@ -2,7 +2,7 @@ import { PendingTimeWrites } from './PendingTimeWrites';
 import { ownsOperation } from '../services/timeWriteQueue';
 import { otherWeekUserId } from '../utils/timeLinks';
 import { Outlet, Link, useNavigate, useLocation } from 'react-router-dom';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronRight, LogOut, Menu, X, WifiOff, Wifi } from 'lucide-react';
 import { useAuthStore } from '../stores/authStore';
@@ -240,8 +240,19 @@ function SidebarIdentity({ companyName, role }: { companyName?: string; role?: R
   return <div className="sidebar-identity"><p className="text-[13px] font-semibold leading-5 text-graphite-950 [overflow-wrap:anywhere]">{companyName || 'Anderssons Isolering'}</p><p className="mt-0.5 text-[11px] text-graphite-500">{role ? roleLabel[role] : 'Medarbetare'}</p></div>;
 }
 
+// One moving surface per menu. Links and their hit areas stay in place.
+function moveMenuHighlight(event: PointerEvent<HTMLElement>) {
+  if (event.pointerType !== 'mouse') return;
+  const link = (event.target as Element).closest<HTMLElement>('.side-nav-link');
+  if (!link || (event.relatedTarget instanceof Node && link.contains(event.relatedTarget))) return;
+  const menu = event.currentTarget;
+  menu.style.setProperty('--item-top', link.offsetTop + 'px');
+  menu.style.setProperty('--item-left', link.offsetLeft + 'px');
+  menu.style.setProperty('--item-height', link.offsetHeight + 'px');
+}
+
 function SidebarNavigation({ items, activePath, onClick }: { items: NavigationItem[]; activePath?: string; onClick?: () => void }) {
-  return <nav className="min-h-0 flex-1 overflow-y-auto px-3 py-5" aria-label="Huvudnavigation">
+  return <nav onPointerOver={moveMenuHighlight} className="nav-track min-h-0 flex-1 overflow-y-auto px-3 py-5" aria-label="Huvudnavigation">
     {(Object.keys(groupLabels) as NavigationGroup[]).map((group) => {
       const groupItems = items.filter((item) => item.group === group);
       if (!groupItems.length) return null;

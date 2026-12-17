@@ -319,7 +319,7 @@ export default function Reports() {
     <AppShell>
       <PageHeader
         title="Rapport för timmar"
-        description="Kontrollera perioden före lönekörningen. Bara attesterad tid följer med i filerna."
+        help="Kontrollera perioden före lönekörningen. Bara attesterad tid följer med i filerna."
       />
 
       <Toolbar className="grid grid-cols-1">

@@ -132,17 +132,23 @@ test('customer counts follow filters, identity survives an empty search and mana
     { id: 'project-3', name: 'Annans projekt', customer: { id: 'customer-2', name: 'Annan kund' } },
   ] });
   await view.findByRole('heading', { name: 'Testkund' });
-  assert.ok(view.getByText('2 aktiva projekt. Välj ett projekt för att öppna detaljerna.'));
+  assert.ok(view.getByText('2 aktiva projekt'));
+  const info = view.getByRole('button', { name: 'Information om Testkund' });
+  assert.equal(view.queryByRole('tooltip'), null);
+  fireEvent.click(info);
+  assert.equal(view.getByRole('tooltip').textContent, 'Välj ett projekt för att öppna detaljerna.');
+  fireEvent.keyDown(info, { key: 'Escape' });
+  assert.equal(view.queryByRole('tooltip'), null);
   fireEvent.click(view.getByRole('button', { name: 'Filter', exact: true }));
   fireEvent.change(view.getByRole('combobox', { name: 'Filtrera på projektstatus' }), { target: { value: 'PLANNED' } });
-  await view.findByText('1 projekt i urvalet. Välj ett projekt för att öppna detaljerna.');
+  await view.findByText('1 projekt i urvalet');
   assert.match(view.container.querySelector('[aria-label="Kundens projektstatus i urvalet"]').textContent, /Planerade1Pågående0Avslutade0/);
   fireEvent.change(view.getByRole('searchbox'), { target: { value: 'Saknas' } });
   await view.findByText('Inga projekt matchar');
   assert.ok(view.getByRole('heading', { name: 'Testkund' }));
   fireEvent.change(view.getByRole('searchbox'), { target: { value: '' } });
   fireEvent.click(view.getByRole('button', { name: 'Rensa', exact: true }));
-  await view.findByText('2 aktiva projekt. Välj ett projekt för att öppna detaljerna.');
+  await view.findByText('2 aktiva projekt');
   await openTools(view);
   assert.equal(view.queryByRole('link', { name: /Annans projekt/ }), null);
   assert.equal(view.getByRole('link', { name: /0042.*Testprojekt/ }).getAttribute('href'), '/projects/project-1?customerId=customer-1');

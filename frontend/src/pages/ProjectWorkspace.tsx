@@ -10,6 +10,7 @@ import type { WorkspaceProject } from '../types/projectWorkspace';
 import { AppShell, DataTable, Dialog, EmptyState, PageHeader, StatusBadge, Tabs } from '../components/ui/design';
 import { IdentityMark } from '../components/ui/IdentityMark';
 import { ProjectDialog } from '../components/ProjectDialog';
+import { ProjectPreview, type PreviewControls } from '../components/ProjectPreview';
 import { QueryError } from '../components/ui/QueryError';
 import { ListSkeleton } from '../components/ui/Skeleton';
 import { formatDate, formatHours, formatProjectStatus } from '../utils/format';
@@ -45,6 +46,7 @@ export default function ProjectWorkspace() {
   const [addition, setAddition] = useState<{ projectId?: string; kind: 'note' | 'task' } | null>(null);
   const panelTitle = useRef<HTMLHeadingElement>(null);
   const inspector = useRef<HTMLElement>(null);
+  const preview = useRef<PreviewControls>(null);
   const previousRow = useRef<HTMLAnchorElement | null>(null);
   const editorTrigger = useRef<HTMLButtonElement | null>(null);
   const openProjectEditor = (project: WorkspaceProject | 'new', trigger: HTMLButtonElement) => {
@@ -143,7 +145,9 @@ export default function ProjectWorkspace() {
 
   if (workspace.isLoading) return <ListSkeleton />;
   return <AppShell><div className={`workspace-page ${id ? 'workspace-context-open' : ''}`}>
-    <PageHeader title="Projektarbetsyta" action={<div className="flex flex-wrap gap-2">
+    <PageHeader title="Projektarbetsyta"
+      help={`Välj en rad för att öppna projektet. På en bred skärm kan du först peka på en projektrad eller använda Tab för en förhandsvisning.${manager ? ' Pennan öppnar redigering. Du hittar arkivet i projekturvalet.' : ''}`}
+      action={<div className="flex flex-wrap gap-2">
       {manager && <button className="btn-secondary" onClick={() => setAddition({ projectId: selected?.active ? selected.id : undefined, kind: 'note' })} disabled={workspace.isError || !projects.some(project => project.active)}><Plus size={16} aria-hidden="true" />Lägg till</button>}
       <button className="btn-primary" onClick={event => openProjectEditor('new', event.currentTarget)} disabled={workspace.isError}><Plus size={16} aria-hidden="true" />Nytt projekt</button>
     </div>} />
@@ -179,12 +183,21 @@ export default function ProjectWorkspace() {
           {archived ? 'Hantera arkiv' : 'Hantera och arkivera'}<ArrowUpRight size={14} aria-hidden="true" />
         </Link>}
       </div>
-      <div className={`workspace-split ${id ? 'workspace-has-selection' : ''}`}>
-        <section className="workspace-master" aria-label="Projektlista">
+      <div className={`workspace-split ${id ? 'workspace-has-selection' : ''}`}
+        onPointerLeave={() => preview.current?.clear()}
+        onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) preview.current?.clear(); }}>
+        <section className="workspace-master" aria-label="Projektlista" onClick={event => {
+          const link = (event.target as Element).closest('a');
+          if (link) previousRow.current = link;
+        }}>
           {view === 'projects' ? shown.length ? <div className="workspace-directory">{shown.map(project => (
             <div key={project.id} className={`workspace-project-row ${id === project.id ? 'workspace-project-selected' : ''}`}>
-              <Link to={path(project.id)} onClick={event => { previousRow.current = event.currentTarget; }} className="workspace-project-link" aria-current={id === project.id ? 'true' : undefined}>
-                <IdentityMark name={project.customer?.name || 'Intern'} />
+              <Link to={path(project.id)}
+                onPointerEnter={event => { if (event.pointerType === 'mouse') preview.current?.show(project.id, 100); }}
+                onPointerLeave={() => preview.current?.cancelPending()}
+                onFocus={() => preview.current?.show(project.id)}
+                className="workspace-project-link" aria-current={id === project.id ? 'true' : undefined}>
+                <span className="workspace-folder"><IdentityMark name={project.customer?.name || 'Intern'} /></span>
                 <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
                   <span className={`block font-semibold ${id === project.id ? 'text-primary-800' : 'text-graphite-950'}`}>{project.name}</span>
                   <span className="mt-1 block text-xs text-graphite-600">{project.code} · {project.customer?.name || 'Intern'}<span className="sm:hidden"> · {formatProjectStatus(project)}</span></span>
@@ -241,7 +254,9 @@ export default function ProjectWorkspace() {
               {tab === 'notes' && <div className="pt-4">{manager && selected.active && <button className="workspace-text-button" onClick={() => setAddition({ projectId: selected.id, kind: 'note' })}><Plus size={14} />Lägg till anteckning</button>}<NoteRows rows={selected.updates.map(update => ({ project: selected, update }))} />{selected.notes && <div className="border-t border-graphite-200 py-4"><h3 className="text-xs font-semibold text-graphite-600">Äldre projektanteckning</h3><p className="mt-2 whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{selected.notes}</p></div>}</div>}
               {tab === 'hours' && <WorkspaceHours key={selected.id} project={selected} />}
             </Tabs>
-          </> : <div className="workspace-placeholder"><FolderKanban size={28} aria-hidden="true" /><h2 className="section-title">Välj ett projekt</h2><p>Välj en rad för att se uppgifter, anteckningar och timmar.{manager && view === 'projects' && ' Med pennan kan du redigera direkt i listan.'}</p></div>}
+          </> : view === 'projects' ? (shown.length > 0 &&
+            <ProjectPreview key={`${user?.companyId}-${user?.id}-${user?.role}-${params}`} ref={preview} projects={shown} archived={archived} />
+          ) : <div className="workspace-placeholder"><FolderKanban size={28} aria-hidden="true" /><h2 className="section-title">Välj ett projekt</h2><p>Välj en rad för att se uppgifter, anteckningar och timmar.</p></div>}
         </section>
       </div>
     </>}

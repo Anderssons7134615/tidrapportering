@@ -180,7 +180,8 @@ export default function Projects() {
       {customerView && <Link to={directoryPath} className="btn-secondary inline-flex w-fit"><ArrowLeft className="h-4 w-4" aria-hidden="true" />Tillbaka till kunder</Link>}
       <PageHeader
         title={customerView ? customerName || 'Kundens projekt' : 'Projekt'}
-        description={customerView ? `${countLabel(visibleProjects.length)}. Välj ett projekt för att öppna detaljerna.` : managing ? isManager ? 'Uppgifter, underlag och hantering av projekten.' : 'Dina öppna uppgifter visas först.' : 'Välj en kund för att se deras projekt.'}
+        description={customerView ? countLabel(visibleProjects.length) : undefined}
+        help={customerView ? 'Välj ett projekt för att öppna detaljerna.' : managing ? isManager ? 'Här hanterar du projekt, uppgifter och underlag.' : 'Dina öppna uppgifter visas först.' : 'Välj en kund för att se deras projekt.'}
         action={(
           <div className="flex flex-wrap gap-2">
             {(isManager || user?.role === 'EMPLOYEE') && <button type="button" className="btn-primary" onClick={() => setProjectDialog({})}>Nytt projekt</button>}

@@ -55,6 +55,95 @@ function setup({ path = '/projects', role = 'ADMIN', count = 3, handler } = {}) 
   return { view: render(React.createElement(QueryClientProvider, { client }, React.createElement(MemoryRouter, { initialEntries: [path] }, React.createElement(App)))), client };
 }
 
+test('heading help opens by keyboard or tap and dismisses without affecting the project list', async () => {
+  const { view } = setup();
+  const info = await view.findByRole('button', { name: 'Information om Projektarbetsyta' });
+  const list = view.getByRole('region', { name: 'Projektlista' });
+  const count = requests.length;
+  assert.equal(info.getAttribute('aria-expanded'), 'false');
+  assert.equal(view.queryByRole('tooltip'), null);
+  act(() => info.focus());
+  const tip = view.getByRole('tooltip');
+  assert.equal(tip.id, info.getAttribute('aria-describedby'));
+  assert.match(tip.textContent, /förhandsvisning/);
+  fireEvent.keyDown(info, { key: 'Escape' });
+  assert.equal(view.queryByRole('tooltip'), null);
+  assert.equal(document.activeElement, info);
+  fireEvent.click(info);
+  assert.equal(info.getAttribute('aria-expanded'), 'true');
+  fireEvent.click(info);
+  assert.equal(view.queryByRole('tooltip'), null);
+  fireEvent.click(info);
+  fireEvent.pointerDown(list);
+  assert.equal(view.queryByRole('tooltip'), null);
+  assert.equal(requests.length, count);
+});
+
+test('desktop previews follow focus and the current list, without navigation, fetching or replacing an open project', async t => {
+  const matchMedia = window.matchMedia;
+  t.mock.method(window, 'matchMedia', query => ({ ...matchMedia(query), matches: query === '(min-width: 1280px)' }));
+  const { view } = setup({ handler: path => {
+    if (path === '/api/project-workspace') {
+      records[0].tasks = [{ title: 'Redan klar', status: 'DONE' }, { title: 'Montera', status: 'TODO', dueDate: '2026-10-12' }];
+      records[0].updates = [{ content: 'Ny uppgift på plats', occurredAt: '2026-10-08T10:00:00Z' }];
+      records[1].status = 'PLANNED';
+      records[1].tasks = [{ title: 'Historisk uppgift', status: 'TODO', dueDate: '2025-01-02' }];
+    }
+  } });
+  const directory = within(await view.findByRole('region', { name: 'Projektlista' }));
+  const panel = within(view.getByRole('region', { name: 'Projektpanel' }));
+  const filter = view.getByRole('combobox', { name: 'Projekturval' });
+  const first = directory.getByRole('link', { name: /Provprojekt 0/ });
+  const start = requests.length;
+  assert.ok(panel.getByText('Projekt i urvalet'));
+  fireEvent.focus(first);
+  assert.ok(panel.getByRole('heading', { name: 'Provprojekt 0' }));
+  for (const text of ['Montera', 'Ny uppgift på plats', '1,25 h', '0,75 h']) assert.ok(panel.getByText(text));
+  assert.equal(panel.queryByText('Redan klar'), null);
+  assert.equal(first.hasAttribute('aria-current'), false);
+  fireEvent.keyDown(first, { key: 'Escape' });
+  assert.ok(panel.getByText('Projekt i urvalet'));
+  fireEvent.focus(first);
+  fireEvent.change(filter, { target: { value: 'archived' } });
+  assert.equal(panel.queryByText('Provprojekt 0'), null);
+  assert.equal(panel.queryByText('Planerade'), null);
+  fireEvent.focus(directory.getByRole('link', { name: /Provprojekt 1/ }));
+  assert.ok(panel.getByText('Arkiverad'));
+  assert.equal(panel.queryByText('Planerad'), null);
+  assert.equal(panel.queryByText('Historisk uppgift'), null);
+  fireEvent.change(filter, { target: { value: 'active' } });
+  assert.equal(requests.length, start);
+  fireEvent.click(directory.getByRole('link', { name: /Provprojekt 0/ }));
+  await panel.findByRole('heading', { name: 'Provprojekt 0' });
+  fireEvent.focus(directory.getByRole('link', { name: /Provprojekt 2/ }));
+  assert.ok(panel.getByRole('heading', { name: 'Provprojekt 0' }));
+  assert.equal(panel.queryByText('Förhandsvisning'), null);
+  assert.ok(requests.every(request => request.method === 'GET'));
+});
+
+test('previews use the latest visible hours for the role and clear when a project leaves the list', async t => {
+  const matchMedia = window.matchMedia;
+  t.mock.method(window, 'matchMedia', query => ({ ...matchMedia(query), matches: query === '(min-width: 1280px)' }));
+  const { view, client } = setup({ role: 'EMPLOYEE', handler: path => {
+    if (path === '/api/project-workspace') records[0].hours = { reported: null, approved: null };
+  } });
+  const directory = within(await view.findByRole('region', { name: 'Projektlista' }));
+  const panel = within(view.getByRole('region', { name: 'Projektpanel' }));
+  fireEvent.focus(directory.getByRole('link', { name: /Provprojekt 0/ }));
+  assert.ok(panel.getByText('Förhandsvisning'));
+  assert.equal(panel.queryByText(/Rapporterat|Attesterat|0 h/), null);
+  const refresh = items => act(async () => {
+    client.setQueryData(['project-workspace', 'c-a', 'u1', 'EMPLOYEE'], { items });
+  });
+  await refresh([{ ...records[0], hours: { reported: null, approved: 4.5 } }, records[2]]);
+  await panel.findByText('4,5 h');
+  assert.ok(panel.getByText('Attesterat'));
+  assert.equal(panel.queryByText('Rapporterat'), null);
+  await refresh([{ ...records[0], active: false }, records[2]]);
+  await panel.findByText('Projekt i urvalet');
+  assert.equal(panel.queryByText('Provprojekt 0'), null);
+});
+
 test('the workspace opens with active projects and keeps all 251 original IDs in separate lists without writes', async () => {
   const { view } = setup({ count: 251 });
   const directory = within(await view.findByRole('region', { name: 'Projektlista' }));
@@ -242,6 +331,25 @@ test('on a narrow screen project details start at the header and back returns to
   assert.deepEqual(showRow.mock.calls[0].arguments, [{ block: 'center' }]);
   assert.equal(document.activeElement === row, true);
 });
+
+for (const tab of ['tasks', 'notes']) {
+  test(`back restores the exact ${tab} link on a narrow screen`, async t => {
+    const matchMedia = window.matchMedia;
+    t.mock.method(window, 'matchMedia', query => ({ ...matchMedia(query), matches: query === '(max-width: 1279px)' }));
+    const { view } = setup({ path: '/projects?view=' + tab, handler: path => {
+      if (path === '/api/project-workspace') records[2].tasks = [{ id: 'target', title: 'Provuppgift', status: 'TODO' }];
+    } });
+    const list = within(await view.findByRole('region', { name: 'Projektlista' }));
+    const link = list.getByRole('link', { name: /Provprojekt 2/ });
+    const scroll = t.mock.method(link, 'scrollIntoView');
+    fireEvent.click(link);
+    const panel = within(view.getByRole('region', { name: 'Projektpanel' }));
+    await panel.findByRole('heading', { name: 'Provprojekt 2' });
+    fireEvent.click(panel.getByRole('link', { name: 'Till projektlistan' }));
+    assert.equal(document.activeElement, link);
+    assert.deepEqual(scroll.mock.calls[0].arguments, [{ block: 'center' }]);
+  });
+}
 
 test('opening a project keeps its older notes and shows only hours, with no financial API calls', async () => {
   const { view } = setup({ path: '/projects/p-0' });

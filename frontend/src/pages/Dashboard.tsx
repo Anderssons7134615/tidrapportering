@@ -6,6 +6,7 @@ import { dashboardApi } from '../services/api';
 import { useAuthStore } from '../stores/authStore';
 import { DashboardSkeleton } from '../components/ui/Skeleton';
 import { QueryError } from '../components/ui/QueryError';
+import { HelpHeading } from '../components/ui/HelpHeading';
 import type { DashboardActionItem } from '../types';
 import { formatHours, parseDateOnlyLocal, toDateInputValue } from '../utils/format';
 import { buildDashboardActionRows, getDashboardPrimaryAction } from '../utils/dashboardPresentation';
@@ -55,7 +56,8 @@ export default function Dashboard() {
     <div className="space-y-4 lg:space-y-5">
       <header className="flex flex-col gap-4 border-b border-graphite-200 pb-4 lg:flex-row lg:items-end lg:justify-between">
         <div className="min-w-0">
-          <h1 className="page-title">{isManager ? 'Dagens läge' : `God arbetsdag${firstName ? `, ${firstName}` : ''}`}</h1>
+          <HelpHeading as="h1" className="page-title" title={isManager ? 'Dagens läge' : `God arbetsdag${firstName ? `, ${firstName}` : ''}`}
+            help={isManager ? 'Här ser du teamets rapporterade timmar och genvägar till projekt och attest.' : 'Här ser du din rapporterade tid och vilka dagar du kan behöva fylla i.'} />
           <p className="mt-1 max-w-3xl text-sm leading-6 text-graphite-600">
             {headlineText({ isManager, approvalReminderCount, hasMissingWeekdays: missingWeekdays.length > 0 })}{' '}
             {formatPeriod(data?.period?.weekStart, data?.period?.weekEnd)}.
@@ -223,7 +225,7 @@ function headlineText({
 }) {
   if (isManager) {
     if (approvalReminderCount) return 'Fredagens attestkontroll är redo.';
-    return 'Tid, projekt och teamets vecka på ett ställe.';
+    return null;
   }
   return hasMissingWeekdays ? 'Veckan behöver kompletteras.' : 'Veckan är i fas.';
 }

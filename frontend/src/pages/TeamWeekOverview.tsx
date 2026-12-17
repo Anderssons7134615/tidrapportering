@@ -20,6 +20,7 @@ import { AppShell, EmptyState, PageHeader, ReviewSummary, StatusBadge, TaskSecti
 import { formatDate, formatHours, parseDateOnlyLocal } from '../utils/format';
 import { todayInStockholm, validDateKey } from '../utils/timeLinks';
 import { QueryError } from '../components/ui/QueryError';
+import { HelpHeading } from '../components/ui/HelpHeading';
 import { IdentityMark } from '../components/ui/IdentityMark';
 
 const weekStatusLabel: Record<string, string> = {
@@ -167,7 +168,7 @@ export default function TeamWeekOverview() {
     <AppShell>
       <PageHeader
         title="Teamvecka"
-        description="Tid, avvikelser och attest. Hela teamets vecka på samma plats."
+        help="Här ser du teamets tid, avvikelser och attest för den valda veckan."
         action={
           <div className="flex items-center gap-2">
             <button onClick={() => navigateWeek('prev')} className="btn-secondary px-3" type="button" aria-label="Föregående vecka">
@@ -192,7 +193,7 @@ export default function TeamWeekOverview() {
 
       <TaskSection className="team-week-section space-y-4">
         <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
-          <div className="min-w-0"><h2 className="sr-only">Rapporteringskontroll</h2><p className="text-xs text-graphite-500">Vardagar till och med idag förväntas vara rapporterade, utom för personer med undantag.</p></div>
+          <HelpHeading title="Rapporteringskontroll" help="Vardagar till och med idag förväntas vara rapporterade, utom för personer med undantag." />
 
           <div className="relative w-full xl:w-80">
             <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -303,7 +304,10 @@ function TeamWeekUserRow({
       <div className="team-week-row">
         <button type="button" onClick={toggleAll} aria-expanded={expanded} aria-controls={`team-week-${user.userId}`} className="team-week-name" aria-label={`${expanded ? 'Dölj' : 'Visa'} vecka för ${user.userName}`}>
           <IdentityMark name={user.userName} identity={user.userId} person />
-          <span className="min-w-0"><span className="block text-[13px] font-semibold text-graphite-950 [overflow-wrap:anywhere]">{user.userName}</span><span className="mt-1 block"><StatusBadge label={attention.label} tone={attention.tone} quiet={user.attentionStatus === 'OK' || user.attentionStatus === 'APPROVED'} /></span></span>
+          <span className="team-week-identity min-w-0">
+            <span className="team-week-label block text-sm font-semibold text-graphite-950 [overflow-wrap:anywhere]">{user.userName}</span>
+            <span className="mt-1 block"><StatusBadge label={attention.label} tone={attention.tone} quiet={user.attentionStatus === 'OK' || user.attentionStatus === 'APPROVED'} /></span>
+          </span>
         </button>
         <div className="team-week-days">
           {visibleDays.map((day) => <DayCell key={day.date} day={day} userName={user.userName} selected={expanded && selectedDay === day.date} onSelect={() => selectDay(day.date)} />)}

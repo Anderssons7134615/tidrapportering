@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, type HTMLAttributes, type KeyboardEvent, type ReactNode } from 'react';
 import { AlertCircle, CheckCircle2, CircleDashed, Clock3, Loader2, X } from 'lucide-react';
+import { HelpHeading } from './HelpHeading';
 
 type Tone = 'blue' | 'green' | 'yellow' | 'red' | 'gray' | 'slate' | 'orange' | 'dark';
 
@@ -32,17 +33,19 @@ export function AppShell({ children }: { children: ReactNode }) {
 export function PageHeader({
   title,
   description,
+  help,
   action,
 }: {
   title: string;
   description?: string;
+  help?: string;
   action?: ReactNode;
 }) {
   return (
     <header className="app-header">
       <div className="flex flex-col gap-4 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
         <div className="min-w-0 max-w-full sm:flex-1 sm:basis-80">
-          <h1 className="page-title">{title}</h1>
+          <HelpHeading as="h1" className="page-title" title={title} help={help} />
           {description && <p className="app-description">{description}</p>}
         </div>
         {action && <div className="max-w-full shrink-0">{action}</div>}

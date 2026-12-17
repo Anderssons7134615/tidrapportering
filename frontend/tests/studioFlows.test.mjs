@@ -368,7 +368,13 @@ test('time form reads old cached projects during options failure and preserves u
   fireEvent.focus(picker); fireEvent.change(picker, { target: { value: 'Montageprojekt' } });
   fireEvent.click(await view.findByRole('option', { name: /0042 · Montageprojekt/ }));
   fireEvent.click(view.getByRole('button', { name: 'Montage', exact: true }));
+  const preset = view.getByRole('button', { name: '7,5 h', exact: true });
+  assert.equal(preset.getAttribute('aria-pressed'), 'false');
+  fireEvent.click(preset);
+  assert.equal(preset.getAttribute('aria-pressed'), 'true');
+  assert.equal(view.getByRole('textbox', { name: 'Antal timmar' }).value, '7,5');
   fireEvent.change(view.getByRole('textbox', { name: 'Antal timmar' }), { target: { value: '7,25' } });
+  assert.equal(preset.getAttribute('aria-pressed'), 'false');
   fireEvent.click(view.getByRole('button', { name: 'Spara tidrad' }));
   await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
   const saved = offline.useOfflineStore.getState().pendingEntries[0];

@@ -15,6 +15,7 @@ import { useAuthStore } from '../stores/authStore';
 import type { TimeEntry, WeekLock } from '../types';
 import { AppShell, ConfirmDialog, DataList, DataRow, DataTable, EmptyState, PageHeader, ReviewSummary, StatusBadge, TaskSection } from '../components/ui/design';
 import { QueryError } from '../components/ui/QueryError';
+import { HelpHeading } from '../components/ui/HelpHeading';
 import { formatHours, parseDateOnlyLocal, toDateInputValue } from '../utils/format';
 
 const weekdayLabels = ['Mån', 'Tis', 'Ons', 'Tor', 'Fre', 'Lör', 'Sön'];
@@ -148,7 +149,7 @@ export default function Approval() {
       {pendingTimeChanges && <p role="status" className="mb-4 text-sm text-amber-800">Sparade tidsändringar väntar på kvittens. Synka och kontrollera veckan innan du attesterar.</p>}
       <PageHeader
         title="Attestering"
-        description="Granska veckor per anställd, hitta avvikelser och godkänn när allt stämmer."
+        help="Granska veckor per anställd, hitta avvikelser och godkänn när allt stämmer."
       />
 
       <ReviewSummary>
@@ -159,7 +160,7 @@ export default function Approval() {
       </ReviewSummary>
 
       <TaskSection
-        title={<div><h2 className="section-title">Veckor att granska</h2><p className="mt-1 text-sm text-graphite-600">Öppna en rad för att läsa och rätta dess tidrader innan beslut.</p></div>}
+        title={<HelpHeading title="Veckor att granska" help="Öppna en rad för att läsa och rätta dess tidrader innan beslut." />}
         action={<StatusBadge label={`${pendingLocks.length} väntar`} tone={pendingLocks.length ? 'yellow' : 'green'} />}
       >
 
