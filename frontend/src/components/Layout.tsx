@@ -155,13 +155,13 @@ export default function Layout() {
       {syncIssues.length > 0 && (
         <div ref={syncWarningRef} className="border-b border-amber-200 bg-amber-50 px-4 py-3" role="alert">
           <div className="mx-auto flex max-w-[96rem] flex-col gap-2 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between">
-            <p>
+            <p className="min-w-0 flex-1">
               <span className="font-semibold">{syncIssues.length === 1 ? '1 sparad ändring' : `${syncIssues.length} sparade ändringar`} behöver följas upp.</span>{' '}
               {legacySyncIssues.length > 0
                 ? 'Äldre sparade rader synkas inte automatiskt. Hämta dem först och jämför sedan med rapporterad tid, så att inget dubbleras.'
                 : syncIssues[0]?.write?.operation === 'COPY_DAY' ? 'Se kopieringen nedan.' : syncIssues[0]?.syncError}
             </p>
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-2 sm:shrink-0">
               {legacySyncIssues.length > 0 && (
                 <button type="button" className="btn-secondary shrink-0" onClick={downloadSavedOfflineEntries}>
                   Hämta sparade rader

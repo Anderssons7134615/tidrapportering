@@ -18,6 +18,14 @@ before(async () => {
   dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost', pretendToBeVisual: true });
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, HTMLDialogElement: dom.window.HTMLDialogElement, Node: dom.window.Node, MutationObserver: dom.window.MutationObserver, getComputedStyle: dom.window.getComputedStyle, localStorage: dom.window.localStorage, FormData: dom.window.FormData });
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+  // JSDOM has no Web Locks. Model the browser's exclusive per-key lock for UI
+  // recovery tests; the independent journal tests cover no-lock interleavings.
+  const lockTails = new Map();
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: { request(name, callback) {
+    const tail = (lockTails.get(name) || Promise.resolve()).catch(() => {}).then(() => callback({ name }));
+    lockTails.set(name, tail);
+    return tail.finally(() => { if (lockTails.get(name) === tail) lockTails.delete(name); });
+  } } });
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   dom.window.HTMLElement.prototype.scrollIntoView = function () {};
   dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
@@ -41,8 +49,25 @@ before(async () => {
   ({ refreshTimeQueries } = await vite.ssrLoadModule('/src/utils/timeQueries.ts'));
   ({ formatHours } = await vite.ssrLoadModule('/src/utils/format.ts'));
 });
-afterEach(() => { cleanup(); clients.splice(0).forEach(client => client.clear()); globalThis.fetch = originalFetch; localStorage.clear(); offline.useOfflineStore.setState({ pendingEntries: [], isOnline: false }); });
+afterEach(() => { cleanup(); clients.splice(0).forEach(client => client.clear()); globalThis.fetch = originalFetch; localStorage.clear(); offline.useOfflineStore.setState({ pendingEntries: [], isOnline: false, journalError: undefined }); });
 after(async () => { await vite?.close(); dom?.window.close(); });
+
+// Read the actual independent storage records, not Zustand's in-memory view.
+function persistedEntries() {
+  const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
+  return keys.filter(key => key.startsWith('tidapp-offline:v4:row:')).map(key => {
+    const id = key.slice('tidapp-offline:v4:row:'.length);
+    if (localStorage.getItem('tidapp-offline:v4:terminal:' + id)) return null;
+    const row = JSON.parse(localStorage.getItem(key)).entry;
+    const meta = localStorage.getItem('tidapp-offline:v4:meta:' + id);
+    if (meta) {
+      for (const field of ['retryAt', 'attempts', 'retryable', 'mayHaveCommitted', 'syncError', 'syncErrorCode']) delete row[field];
+      Object.assign(row, JSON.parse(meta));
+    }
+    if (localStorage.getItem('tidapp-offline:v4:uncertain:' + id) || keys.some(k => k.startsWith('tidapp-offline:v4:active:' + id + ':'))) row.mayHaveCommitted = true;
+    return row;
+  }).filter(Boolean).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
 
 function client() {
   const instance = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity }, mutations: { retry: false, gcTime: 0 } } });
@@ -393,28 +418,31 @@ test('existing offline v2 rows and inventory retry payload survive shell mount a
   localStorage.setItem('tidapp-offline', JSON.stringify({ version: 2, state: { pendingEntries, isOnline: false } }));
   const stock = JSON.stringify({ itemId: 'stock1', input: { kind: 'ISSUE', quantity: 2, projectId: 'p1', idempotencyKey: 'synthetic-stable-id' } });
   localStorage.setItem('tidapp-inventory-pending:u1', stock);
-  await offline.useOfflineStore.persist.rehydrate();
+  offline.useOfflineStore.getState().refresh();
   offline.useOfflineStore.setState({ isOnline: false });
   const { view } = setup(() => React.createElement('h1', null, 'Testvy'), { shell: true });
   assert.ok(view.getAllByLabelText('Offline, 1 ändring väntar på synkning').length);
   fireEvent.click(view.getByRole('button', { name: 'Meny', exact: true }));
   fireEvent.keyDown(document, { key: 'Escape' });
   cleanup();
-  await offline.useOfflineStore.persist.rehydrate();
+  offline.useOfflineStore.getState().refresh();
   assert.deepEqual(offline.useOfflineStore.getState().pendingEntries, pendingEntries);
   assert.deepEqual(JSON.parse(localStorage.getItem('tidapp-offline')).state.pendingEntries, pendingEntries);
+  assert.deepEqual(persistedEntries(), pendingEntries);
   assert.equal(localStorage.getItem('tidapp-inventory-pending:u1'), stock);
 });
 
 test('partial offline response removes only confirmed own rows and refreshes review and payroll', async () => {
   const pendingEntries = ['created', 'rejected', 'missing', 'another-owner'].map(localId => ({ localId, ownerUserId: localId === 'another-owner' ? 'u2' : user.id, date: '2026-10-05', hours: 7.25, projectId: 'p1', activityId: 'a1', billable: true, createdAt: '2026-10-05T15:00:00Z' }));
-  offline.useOfflineStore.setState({ pendingEntries, isOnline: true });
+  localStorage.setItem('tidapp-offline', JSON.stringify({ version: 2, state: { pendingEntries } }));
+  offline.useOfflineStore.getState().refresh();
+  offline.useOfflineStore.setState({ isOnline: true });
   const sent = [];
   const cache = client();
   [...timeKeys, ...projectKeys].forEach(key => cache.setQueryData(key, {}));
   setup(() => React.createElement('h1', null, 'Synktest'), { shell: true, cache, handler: (url, options) => {
     assert.equal(url.pathname, '/api/time-entries/operations'); const body = JSON.parse(options.body); sent.push(body.requestKey);
-    if (body.requestKey === 'created') return { requestKey: body.requestKey, outcome: 'CREATED', resultIds: ['server-created'] };
+    if (body.requestKey === 'created') return { requestKey: body.requestKey, operation: body.operation, outcome: 'CREATED', resultIds: ['server-created'] };
     if (body.requestKey === 'rejected') return Response.json({ code: 'WEEK_APPROVED', error: 'Veckan är attesterad' }, { status: 409 });
     return {};
 
@@ -452,8 +480,13 @@ test('time form reads old cached projects during options failure and preserves u
   assert.equal(view.getByRole('textbox', { name: 'Antal timmar' }).value, '7,5');
   fireEvent.change(view.getByRole('textbox', { name: 'Antal timmar' }), { target: { value: '7,25' } });
   assert.equal(preset.getAttribute('aria-pressed'), 'false');
-  fireEvent.click(view.getByRole('button', { name: 'Spara tidrad' }));
-  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+  const { onlineManager } = await import('@tanstack/react-query');
+  onlineManager.setOnline(false);
+  try {
+    fireEvent.click(view.getByRole('button', { name: 'Spara tidrad' }));
+    await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+    assert.equal(persistedEntries().length, 1);
+  } finally { onlineManager.setOnline(true); }
   const saved = offline.useOfflineStore.getState().pendingEntries[0];
   assert.equal(saved.hours, 7.25); assert.equal(saved.ownerUserId, 'u1'); assert.equal(saved.projectId, 'p1');
   assert.ok(requested.includes('/api/projects/options'));
@@ -474,7 +507,7 @@ function setupReportingForOther(getPeople, { online = true, editing = false, get
     if (url.pathname === '/api/time-entries/operations') {
       const body = JSON.parse(options.body);
       sent.push(body);
-      return { requestKey: body.requestKey, outcome: 'CREATED', resultIds: ['new-entry'] };
+      return { requestKey: body.requestKey, operation: body.operation, outcome: 'CREATED', resultIds: ['new-entry'] };
     }
   } });
   return { ...result, sent, days };
@@ -814,19 +847,19 @@ test('journal is durable before network and reload retries the identical key aft
   const sent = [];
   globalThis.fetch = async (_url, options) => {
     const request = JSON.parse(options.body); sent.push(request);
-    const persisted = JSON.parse(localStorage.getItem('tidapp-offline')).state.pendingEntries;
+    const persisted = persistedEntries();
     assert.equal(persisted[0].localId, request.requestKey);
     assert.deepEqual(persisted[0].write, operation);
     throw new Error('SYNTHETIC response lost after server commit');
   };
   await assert.rejects(writes.saveTimeWrite(operation));
   assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1);
-  await offline.useOfflineStore.persist.rehydrate();
+  offline.useOfflineStore.getState().refresh();
   const row = offline.useOfflineStore.getState().pendingEntries[0];
   assert.equal(row.retryable, true); assert.equal(row.mayHaveCommitted, true);
   globalThis.fetch = async (_url, options) => {
     const request = JSON.parse(options.body); sent.push(request);
-    return Response.json({ requestKey: request.requestKey, outcome: 'REPLAYED', resultIds: ['e1'], resourceExists: true });
+    return Response.json({ requestKey: request.requestKey, operation: request.operation, outcome: 'REPLAYED', resultIds: ['e1'], resourceExists: true });
   };
   await writes.dispatchTimeWrite(row);
   assert.deepEqual(sent[1], sent[0]);
@@ -845,6 +878,127 @@ test('local storage failure prevents transport and leaves journal untouched', as
   } finally { prototype.setItem = original; }
 });
 
+test('malformed single-row and vacation acknowledgements preserve the original operation and exact retry key', async () => {
+  auth.useAuthStore.setState({ user, token: 'synthetic-only' });
+  const cases = [
+    { operation: { operation: 'CREATE', payload: { date: '2026-10-05', userId: user.id, projectId: project.id, activityId: activity.id, hours: 2, billable: true } }, ids: ['new1'], invalid: [[], [''], 'abc', ['a', 'b'], [9]] },
+    { operation: { operation: 'WEEK_VACATION', payload: { weekStart: '2026-10-05', userId: user.id, activityId: activity.id, hoursPerDay: 8 } }, ids: ['mon','tue','wed','thu','fri'], invalid: [['mon'], ['mon','tue','wed','thu',''], ['mon','tue','wed','thu','mon']] },
+  ];
+  for (const { operation, ids, invalid } of cases) {
+    const stored = writes.enqueueTimeWrite(operation);
+    const requests = [];
+    let response;
+    globalThis.fetch = async (_, options) => { requests.push(JSON.parse(options.body)); return Response.json({ requestKey: stored.localId, operation: operation.operation, outcome: 'REPLAYED', ...response }); };
+    for (response of [...invalid.map(resultIds => ({ resultIds })), { resultIds: ids, operation: 'DELETE' }, { resultIds: ids, operation: null }]) {
+      await assert.rejects(writes.dispatchTimeWrite(stored));
+      assert.equal(offline.useOfflineStore.getState().pendingEntries[0].localId, stored.localId);
+      assert.equal(offline.useOfflineStore.getState().pendingEntries[0].mayHaveCommitted, true);
+    }
+    response = { resultIds: ids };
+    await writes.dispatchTimeWrite(stored);
+    assert.equal(persistedEntries().length, 0);
+    for (const request of requests) assert.deepEqual(request, { ...operation, requestKey: stored.localId });
+  }
+});
+
+test('a stale saved reference cannot dispatch a terminal or changed-owner operation', async () => {
+  auth.useAuthStore.setState({ user, token: 'synthetic-only' });
+  const operation = { operation: 'DELETE', id: 'e1', revision: 1 };
+  const first = writes.enqueueTimeWrite(operation);
+  let posts = 0;
+  globalThis.fetch = async (_, options) => {
+    posts++;
+    const request = JSON.parse(options.body);
+    return Response.json({ requestKey: request.requestKey, operation: request.operation, outcome: 'DELETED', resultIds: ['e1'] });
+  };
+  await writes.dispatchTimeWrite(first);
+  // Simulate a stale in-memory tab which has not observed the receipt event.
+  offline.useOfflineStore.setState({ pendingEntries: [first] });
+  const receipt = await writes.dispatchTimeWrite(first);
+  assert.equal(receipt.requestKey, first.localId);
+  assert.equal(receipt.outcome, 'DELETED');
+  assert.equal(posts, 1);
+  assert.equal(persistedEntries().length, 0);
+  const second = writes.enqueueTimeWrite(operation);
+  offline.useOfflineStore.getState().updateOperation(second.localId, { retryable: false, syncErrorCode: 'WEEK_APPROVED', syncError: 'Avvisat' });
+  await offline.discardPendingEntry(second.localId, writes.ownsOperation);
+  offline.useOfflineStore.setState({ pendingEntries: [second] });
+  await assert.rejects(writes.dispatchTimeWrite(second), /avslutat/);
+  assert.equal(posts, 1);
+  const third = writes.enqueueTimeWrite(operation);
+  auth.useAuthStore.setState({ user: { ...user, companyId: 'other-company' }, token: 'another-synthetic' });
+  await assert.rejects(writes.dispatchTimeWrite(third), /annat konto/);
+  assert.equal(posts, 1);
+  assert.equal(persistedEntries()[0].localId, third.localId);
+});
+
+test('older-client storage removal preserves the original row but stops automatic and manual transport', async () => {
+  auth.useAuthStore.setState({ user, token: 'synthetic-only' });
+  const row = { localId: 'older-key', ownerUserId: user.id, ownerCompanyId: user.companyId, date: '2026-10-05', hours: 2, projectId: project.id, activityId: activity.id, billable: true, createdAt: '2026-10-05T07:00:00Z' };
+  const oldValue = JSON.stringify({ version: 3, state: { pendingEntries: [row] } });
+  const newValue = JSON.stringify({ version: 3, state: { pendingEntries: [] } });
+  localStorage.setItem('tidapp-offline', oldValue);
+  offline.useOfflineStore.getState().refresh();
+  const stale = offline.useOfflineStore.getState().pendingEntries[0];
+  localStorage.setItem('tidapp-offline', newValue);
+  // Do not fire a storage event: dispatch itself must verify the latest blob.
+  let posts = 0; globalThis.fetch = async () => { posts++; throw new Error('must not send'); };
+  await assert.rejects(writes.dispatchTimeWrite(stale));
+  await assert.rejects(writes.dispatchTimeWrite(stale, true));
+  assert.equal(posts, 0);
+  const retained = offline.useOfflineStore.getState().pendingEntries[0];
+  assert.equal(retained.localId, row.localId);
+  assert.equal(retained.syncErrorCode, 'LEGACY_SYNC_REQUIRES_REVIEW');
+  assert.equal(retained.hours, row.hours);
+  const { PendingTimeWrites } = await vite.ssrLoadModule('/src/components/PendingTimeWrites.tsx');
+  offline.useOfflineStore.setState({ isOnline: true });
+  const { view } = setup(PendingTimeWrites, { handler: () => { posts++; throw new Error('manual reconciliation must not send'); } });
+  const details = view.getByText('Visa underlag för manuell kontroll');
+  details.closest('details').open = true;
+  const close = view.getByRole('button', { name: 'Dokumentera manuell avstämning' });
+  assert.equal(close.disabled, true);
+  fireEvent.change(view.getByRole('textbox', { name: /Referens till kontrollerat serverunderlag/ }), { target: { value: 'Tidrad e1 avstämd 2026-10-06' } });
+  assert.equal(close.disabled, true);
+  fireEvent.click(view.getByRole('checkbox', { name: /Jag har stängt alla äldre flikar/ }));
+  assert.equal(close.disabled, false);
+  fireEvent.click(close);
+  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0));
+  assert.equal(posts, 0);
+  assert.equal(localStorage.getItem('tidapp-offline:v4:terminal:older-key'), 'reconciled');
+  const reviewKey = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).find(key => key.startsWith('tidapp-offline:v4:review:older-key:'));
+  assert.equal(JSON.parse(localStorage.getItem(reviewKey)).record.entry.localId, row.localId);
+  assert.equal(JSON.parse(localStorage.getItem(reviewKey)).record.entry.hours, row.hours);
+});
+
+test('missing projected/durable row cannot silently create a new request key for a still-filled pending form', async () => {
+  auth.useAuthStore.setState({ user, token: 'synthetic-only' });
+  offline.useOfflineStore.setState({ isOnline: false });
+  const row = writes.enqueueTimeWrite({ operation: 'CREATE', payload: { date: '2026-10-05', userId: user.id, projectId: project.id, activityId: activity.id, hours: 2, billable: true } });
+  let posts = 0;
+  const { view } = setup(TimeEntry, { path: '/time-entry?pending=' + row.localId, handler: (url, opts) => {
+    if (opts.method === 'POST') { posts++; throw new Error('must not send'); }
+    if (url.pathname === '/api/projects/options') return [project];
+    if (url.pathname === '/api/activities') return [activity];
+    if (url.pathname === '/api/users') return [user];
+    if (url.pathname === '/api/time-entries') return [];
+  } });
+  const hours = await view.findByRole('textbox', { name: 'Antal timmar' });
+  assert.equal(hours.value, '2');
+  await act(async () => { offline.useOfflineStore.setState({ pendingEntries: [] }); });
+  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries[0]?.localId, row.localId));
+  await act(async () => {
+    localStorage.removeItem('tidapp-offline:v4:row:' + encodeURIComponent(row.localId));
+    offline.useOfflineStore.getState().refresh();
+    offline.useOfflineStore.setState({ isOnline: true });
+  });
+  assert.ok(await view.findByText(/Det tidigare sparförsöket saknar en lokal kvittens\. Ändra inte/));
+  assert.equal(hours.value, '2');
+  assert.equal(view.getByRole('button', { name: 'Spara tidrad' }).disabled, true);
+  fireEvent.submit(hours.closest('form'));
+  assert.equal(posts, 0);
+  assert.equal(persistedEntries().length, 0);
+});
+
 test('delete and vacation survive offline reload; another owner cannot dispatch them', async () => {
   auth.useAuthStore.setState({ user, token: 'synthetic-test' });
   offline.useOfflineStore.setState({ isOnline: false });
@@ -852,7 +1006,7 @@ test('delete and vacation survive offline reload; another owner cannot dispatch 
   assert.equal(await writes.saveTimeWrite(deletion), null);
   assert.equal(await writes.saveTimeWrite(deletion), null);
   assert.equal(await writes.saveTimeWrite({ operation: 'WEEK_VACATION', payload: { weekStart: '2026-10-05', userId: user.id, hoursPerDay: 8 } }), null);
-  await offline.useOfflineStore.persist.rehydrate();
+  offline.useOfflineStore.getState().refresh();
   const rows = offline.useOfflineStore.getState().pendingEntries;
   assert.equal(rows.length, 2); assert.equal(rows[0].write.revision, 4);
   auth.useAuthStore.setState({ user: { ...user, id: 'someone-else' } });
@@ -875,7 +1029,8 @@ test('rejected edit keeps the draft across refetch and adopts a new revision onl
   } });
   const hours = await view.findByRole('textbox', { name: 'Antal timmar' });
   fireEvent.change(hours, { target: { value: '7,25' } });
-  fireEvent.submit(hours.closest('form'));
+  await waitFor(() => assert.equal(view.getByRole('button', { name: 'Uppdatera tidrad' }).disabled, false));
+  fireEvent.click(view.getByRole('button', { name: 'Uppdatera tidrad' }));
   await view.findByRole('button', { name: 'Behåll mina uppgifter och hämta senaste version' });
   assert.equal(hours.value, '7,25'); assert.equal(posts, 1);
   revision = 2;
@@ -890,7 +1045,7 @@ test('saved create can be reopened after reload without sending a new operation'
   auth.useAuthStore.setState({ user, token: 'synthetic-test' });
   offline.useOfflineStore.setState({ isOnline: false });
   const row = writes.enqueueTimeWrite({ operation: 'CREATE', payload: { date: '2026-10-05', userId: user.id, projectId: project.id, activityId: activity.id, hours: 7.25, billable: true, note: 'Sparat utkast' } });
-  await offline.useOfflineStore.persist.rehydrate();
+  offline.useOfflineStore.getState().refresh();
   const { view } = setup(TimeEntry, { path: `/time-entry?pending=${row.localId}`, handler: url => {
     if (url.pathname === '/api/projects/options') return [project];
     if (url.pathname === '/api/activities') return [activity];
@@ -920,8 +1075,63 @@ test('an approved-week conflict keeps the persisted draft when recovery cannot u
   fireEvent.click(await view.findByRole('button', { name: 'Kontrollera om veckan är upplåst' }));
   await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
   assert.equal(hours.value, '7,25');
-  assert.equal(JSON.parse(localStorage.getItem('tidapp-offline')).state.pendingEntries[0].write.payload.hours, 7.25);
+  assert.equal(persistedEntries()[0].write.payload.hours, 7.25);
 });
+
+for (const uncertain of [false, true]) {
+  test('locked new row keeps exact pending draft through retry and reopen, uncertain=' + uncertain, async () => {
+    auth.useAuthStore.setState({ token: 'synthetic-test', user });
+    offline.useOfflineStore.setState({ isOnline: true });
+    const otherProject = { ...project, id: 'p2', code: '0043', name: 'Montageprojekt 2' };
+    const operation = { operation: 'CREATE', payload: { projectId: project.id, activityId: activity.id, userId: user.id, date: '2026-10-05', hours: 1, billable: true, note: 'Extra timme' } };
+    const pending = writes.enqueueTimeWrite(operation);
+    offline.useOfflineStore.getState().updateOperation(pending.localId, { retryable: false, mayHaveCommitted: uncertain, syncErrorCode: 'WEEK_APPROVED', syncError: 'Veckan är godkänd' });
+    const original = { id: 'e0', revision: 1, ...operation.payload, hours: 7, status: 'APPROVED' };
+    let locked = true;
+    const saved = new Map(), attempts = [];
+    const handler = (url, options) => {
+      if (url.pathname === '/api/projects/options') return [project, otherProject];
+      if (url.pathname === '/api/activities') return [activity];
+      if (url.pathname === '/api/users') return [user];
+      if (url.pathname === '/api/time-entries') return [original, ...saved.values()];
+      if (url.pathname === '/api/time-entries/operations') {
+        const request = JSON.parse(options.body); attempts.push(request);
+        assert.deepEqual(request, { ...operation, requestKey: pending.localId });
+        if (saved.has(request.requestKey)) return { requestKey: request.requestKey, operation: 'CREATE', outcome: 'REPLAYED', resultIds: [saved.get(request.requestKey).id] };
+        if (locked) return Response.json({ code: 'WEEK_APPROVED', error: 'Veckan är godkänd' }, { status: 409 });
+        saved.set(request.requestKey, { id: 'e1', revision: 1, ...request.payload });
+        return { requestKey: request.requestKey, operation: 'CREATE', outcome: 'CREATED', resultIds: ['e1'] };
+      }
+    };
+    const path = '/time-entry?pending=' + pending.localId;
+    let { view } = setup(TimeEntry, { path, handler });
+    const persisted = persistedEntries;
+    const findCheck = v => v.findByRole('button', { name: /Kontrollera.*veckan/i });
+    assert.equal((await view.findByRole('textbox', { name: 'Antal timmar' })).value, '1');
+    fireEvent.click(await findCheck(view));
+    await waitFor(() => assert.equal(attempts.length, 1));
+    await waitFor(() => assert.equal(persisted()[0].attempts, 1));
+    assert.equal(saved.size, 0);
+    assert.equal(persisted().length, 1);
+    assert.equal(persisted()[0].localId, pending.localId);
+    assert.deepEqual(persisted()[0].write, operation);
+    assert.equal(persisted()[0].syncErrorCode, 'WEEK_APPROVED');
+    cleanup();
+    offline.useOfflineStore.getState().refresh();
+    offline.useOfflineStore.setState({ isOnline: true });
+    ({ view } = setup(TimeEntry, { path, handler }));
+    assert.equal((await view.findByRole('textbox', { name: 'Antal timmar' })).value, '1');
+    locked = false;
+    fireEvent.click(await findCheck(view));
+    await waitFor(() => assert.equal(persisted().length, 0));
+    assert.equal(attempts.length, 2);
+    assert.equal(saved.size, 1);
+    assert.equal(saved.get(pending.localId).projectId, project.id);
+    assert.equal(saved.get(pending.localId).userId, user.id);
+    assert.equal(saved.get(pending.localId).date, operation.payload.date);
+    assert.equal(saved.get(pending.localId).hours + original.hours, 8);
+  });
+}
 
 test('unlocked weeks are labelled as unlocked and cannot be unlocked again', async () => {
   const { view } = setup(Approval, { path: '/approval', handler: url => {
@@ -1022,11 +1232,35 @@ test('vacation confirmation and saved operation use the same person and week', a
   fireEvent.click(await view.findByRole('button', { name: 'Rapportera hel vecka' }));
   const dialog = view.getByRole('dialog');
   assert.match(dialog.textContent, /Sara Lind/);
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Rapportera 40 h' }));
-  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+  const { onlineManager } = await import('@tanstack/react-query');
+  onlineManager.setOnline(false);
+  try {
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Rapportera 40 h' }));
+    await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+    assert.equal(persistedEntries().length, 1);
+  } finally { onlineManager.setOnline(true); }
   assert.deepEqual(offline.useOfflineStore.getState().pendingEntries[0].write, {
     operation: 'WEEK_VACATION', payload: { weekStart: '2026-10-05', userId: 'u2', hoursPerDay: 8 },
   });
+});
+
+test('confirmed deletion is journaled while React Query is offline', async () => {
+  offline.useOfflineStore.setState({ isOnline: false });
+  const entry = { id: 'e1', userId: user.id, revision: 1, date: '2026-10-06', hours: 7.25, project, activity, status: 'DRAFT' };
+  const { view } = setup(WeekView, { path: '/week?date=2026-10-05', handler: url => {
+    assert.equal(url.pathname, '/api/time-entries/week/2026-10-05');
+    return { entries: [entry], summary: { totalHours: 7.25 }, weekLock: null };
+  } });
+  fireEvent.click(await view.findByRole('button', { name: 'Ta bort tidrad' }));
+  const { onlineManager } = await import('@tanstack/react-query');
+  onlineManager.setOnline(false);
+  try {
+    fireEvent.click(within(view.getByRole('dialog')).getByRole('button', { name: 'Ta bort', exact: true }));
+    await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+    const [persisted] = persistedEntries();
+    assert.equal(persisted.ownerUserId, user.id);
+    assert.deepEqual(persisted.write, { operation: 'DELETE', id: entry.id, revision: entry.revision });
+  } finally { onlineManager.setOnline(true); }
 });
 
 test('a week with missing or mismatched identity cannot be mistaken for my own week', async () => {
@@ -1088,6 +1322,40 @@ test('week resubmission waits for pending changes and cannot submit another pers
   assert.equal(second.view.queryByRole('button', { name: 'Skicka in veckan igen' }), null);
 });
 
+test('week resubmission rechecks the durable journal and refuses an unreadable legacy snapshot', async () => {
+  offline.useOfflineStore.setState({ isOnline: true });
+  let submissions = 0;
+  const { view } = setup(WeekView, { path: '/week?date=2026-10-05', handler: url => {
+    if (url.pathname === '/api/week-locks/submit') { submissions++; return { status: 'SUBMITTED' }; }
+    return { entries: [], summary: { totalHours: 40 }, weekLock: { status: 'DRAFT', userId: user.id } };
+  } });
+  const button = await view.findByRole('button', { name: 'Skicka in veckan igen' });
+  assert.equal(button.disabled, false);
+  localStorage.setItem('tidapp-offline', '{unreadable');
+  fireEvent.click(button);
+  await waitFor(() => assert.equal(button.disabled, true));
+  assert.equal(submissions, 0);
+  assert.equal(localStorage.getItem('tidapp-offline'), '{unreadable');
+});
+
+test('approval confirmation rechecks journal before posting and closes if it cannot be read', async () => {
+  const lock = { id: 'w1', userId: 'u2', user: colleague, status: 'SUBMITTED', weekStartDate: '2026-10-05', isCompleteForApproval: true };
+  let approvals = 0;
+  const { view } = setup(Approval, { path: '/approval?date=2026-10-05&userId=u2', handler: (url, opts) => {
+    if (url.pathname === '/api/week-locks') return [lock];
+    if (opts.method === 'POST') { approvals++; return {}; }
+    return { entries: [{ ...team().users[0].entries[0], userId: 'u2' }], summary: { totalHours: 8 } };
+  } });
+  const region = within(await view.findByRole('region', { name: 'Veckor som väntar på attest' }));
+  fireEvent.click(await region.findByRole('button', { name: 'Godkänn' }));
+  const dialog = view.getByRole('dialog', { name: 'Godkänn vecka' });
+  localStorage.setItem('tidapp-offline', '{unreadable');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Godkänn vecka', exact: true }));
+  await waitFor(() => assert.equal(Boolean(view.queryByRole('dialog', { name: 'Godkänn vecka' })), false));
+  assert.equal(approvals, 0);
+  assert.ok(view.getByRole('alert'));
+});
+
 test('switching between persisted drafts on the same route shows the selected draft', async () => {
   auth.useAuthStore.setState({ user, token: 'synthetic-test' });
   offline.useOfflineStore.setState({ isOnline: false });
@@ -1112,10 +1380,10 @@ test('separate identical time reports keep separate durable request keys', async
   const first = writes.enqueueTimeWrite(write);
   const second = writes.enqueueTimeWrite(write);
   assert.notEqual(first.localId, second.localId);
-  await offline.useOfflineStore.persist.rehydrate();
+  offline.useOfflineStore.getState().refresh();
   assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 2);
   const sent = [];
-  globalThis.fetch = async (_url, options) => { const body = JSON.parse(options.body); sent.push(body.requestKey); return Response.json({ requestKey: body.requestKey, outcome: 'CREATED', resultIds: [body.requestKey] }); };
+  globalThis.fetch = async (_url, options) => { const body = JSON.parse(options.body); sent.push(body.requestKey); return Response.json({ requestKey: body.requestKey, operation: body.operation, outcome: 'CREATED', resultIds: [body.requestKey] }); };
   await writes.dispatchTimeWrite(first); await writes.dispatchTimeWrite(second);
   assert.deepEqual(sent, [first.localId, second.localId]);
   assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
@@ -1324,7 +1592,7 @@ test('a persisted copy requires a complete, distinct receipt and reuses the same
   const operation = { operation: 'COPY_DAY', payload: { date: '2026-10-06', sourceDate: '2026-10-05', userId: 'u1', targetRows: [],
     rows: [{ id: 'r1', revision: 1, hours: 1.25 }, { id: 'r2', revision: 1, hours: 2.75 }] } };
   await writes.saveTimeWrite(operation);
-  const [stored] = JSON.parse(localStorage.getItem('tidapp-offline')).state.pendingEntries;
+  const [stored] = persistedEntries();
   assert.equal(stored.hours, 4);
   assert.deepEqual(stored.write, operation);
   offline.useOfflineStore.setState({ isOnline: true, pendingEntries: [stored] });
@@ -1363,6 +1631,9 @@ test('a lost copy can be closed after a definitive rejection but keeps its origi
       return Response.json({ code: 'FORBIDDEN', error: 'Åtkomst nekad' }, { status: 403 });
     };
     await assert.rejects(writes.dispatchTimeWrite(row));
+    assert.equal(offline.useOfflineStore.getState().refresh(), true);
+    assert.equal(offline.useOfflineStore.getState().pendingEntries[0].localId, row.localId);
+    assert.equal(offline.useOfflineStore.getState().pendingEntries[0].mayHaveCommitted, true);
     let respond;
     const reply = new Promise(resolve => { respond = resolve; });
     const { view } = setup(PendingTimeWrites, { handler: async (_, options) => {
@@ -1371,14 +1642,14 @@ test('a lost copy can be closed after a definitive rejection but keeps its origi
       return Response.json({ code, error: 'Försöket avvisades' }, { status: 409 });
     } });
     assert.equal(view.queryAllByRole('button', { name: 'Avsluta avvisat försök' }).length, 0);
-    fireEvent.click(view.getByRole('button', { name: 'Försök igen med samma kopiering' }));
+    fireEvent.click(await view.findByRole('button', { name: 'Försök igen med samma kopiering' }));
     assert.equal((await view.findByRole('button', { name: 'Kontrollerar kopieringen…' })).disabled, true);
     respond();
     const dismiss = await view.findByRole('button', { name: 'Avsluta avvisat försök' });
     assert.deepEqual(sent, [sent[0], sent[0], sent[0]]);
     assert.equal(offline.useOfflineStore.getState().pendingEntries[0].mayHaveCommitted, false);
     fireEvent.click(dismiss);
-    assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0);
+    await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 0));
     cleanup();
   }
 });

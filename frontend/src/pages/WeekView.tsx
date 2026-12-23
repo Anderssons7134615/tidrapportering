@@ -153,7 +153,7 @@ export default function WeekView() {
 
 function WeekContent() {
   const user = useAuthStore(state => state.user);
-  const { isOnline, pendingEntries } = useOfflineStore();
+  const { isOnline, pendingEntries, journalError } = useOfflineStore();
   const hasPendingWrites = pendingEntries.some(row => ownsOperation(row));
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -179,6 +179,7 @@ function WeekContent() {
 
   const submitMutation = useMutation({
     mutationFn: () => {
+      if (!useOfflineStore.getState().refresh()) throw new Error('Lokala tidsändringar kunde inte kontrolleras. Veckan skickades inte in.');
       if (useOfflineStore.getState().pendingEntries.some(row => ownsOperation(row))) {
         throw new Error('Synka dina väntande tidsändringar innan du skickar in veckan.');
       }
@@ -195,6 +196,7 @@ function WeekContent() {
   });
 
   const deleteMutation = useMutation({
+    networkMode: 'always', // Persist the confirmed operation locally before connectivity returns.
     mutationFn: (entry: TimeEntry) => saveTimeWrite({ operation: 'DELETE', id: entry.id, revision: entry.revision }),
     onSuccess: (ack) => {
       setPendingDelete(null);
@@ -209,6 +211,7 @@ function WeekContent() {
   });
 
   const vacationMutation = useMutation({
+    networkMode: 'always', // Persist the confirmed operation locally before connectivity returns.
     mutationFn: ({ hoursPerDay, userId }: { hoursPerDay: number; userId: string }) => saveTimeWrite({ operation: 'WEEK_VACATION', payload: {
       weekStart: weekStartStr,
       hoursPerDay,
@@ -380,7 +383,7 @@ function WeekContent() {
           <div className="mt-4 space-y-2">
             <p className="text-sm text-graphite-600">Kontrollera veckans tid och skicka in den igen när den stämmer.</p>
             <Button type="button" variant="primary" isLoading={submitMutation.isPending}
-              disabledReason={!isOnline ? 'Anslut till nätet för att skicka in veckan.' : hasPendingWrites ? 'Synka dina väntande tidsändringar först.' : null}
+              disabledReason={journalError || (!isOnline ? 'Anslut till nätet för att skicka in veckan.' : hasPendingWrites ? 'Synka dina väntande tidsändringar först.' : null)}
               onClick={() => submitMutation.mutate()}>
               Skicka in veckan igen
             </Button>

@@ -257,7 +257,7 @@ export const activitiesApi = {
 
 // Time Entries
 export const timeEntriesApi = {
-  write: (operation: TimeWriteRequest) => fetchApi<TimeWriteAck>('/time-entries/operations', { method: 'POST', body: JSON.stringify(operation) }),
+  write: (operation: TimeWriteRequest, signal?: AbortSignal) => fetchApi<TimeWriteAck>('/time-entries/operations', { method: 'POST', body: JSON.stringify(operation), signal }),
   list: (params?: { from?: string; to?: string; userId?: string; projectId?: string; status?: string }) => {
     const searchParams = new URLSearchParams();
     if (params?.from) searchParams.set('from', params.from);

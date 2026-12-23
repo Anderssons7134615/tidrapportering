@@ -8,8 +8,8 @@ import { Check, ChevronDown, Copy, Loader2, PencilLine, RefreshCw, Save } from '
 import toast from 'react-hot-toast';
 import { activitiesApi, projectsApi, timeEntriesApi, usersApi } from '../services/api';
 import { useAuthStore } from '../stores/authStore';
-import { useOfflineStore } from '../stores/offlineStore';
-import { enqueueTimeWrite, dispatchTimeWrite, ownsOperation } from '../services/timeWriteQueue';
+import { discardPendingEntry, freshPendingEntry, pendingTerminal, useOfflineStore } from '../stores/offlineStore';
+import { enqueueTimeWrite, dispatchTimeWrite, ownsOperation, operationOf } from '../services/timeWriteQueue';
 import { useHaptic } from '../hooks/useHaptic';
 import { AppShell, Button, DataList, DataRow, FormField, TaskSection } from '../components/ui/design';
 import { QueryError } from '../components/ui/QueryError';
@@ -59,7 +59,7 @@ function TimeEntryForm() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { user } = useAuthStore();
-  const { isOnline, pendingEntries, removePendingEntries } = useOfflineStore();
+  const { isOnline, pendingEntries } = useOfflineStore();
   const { trigger: haptic } = useHaptic();
   const canReportForOthers = user?.role === 'ADMIN' || user?.role === 'SUPERVISOR';
   const entryId = searchParams.get('id');
@@ -98,9 +98,9 @@ function TimeEntryForm() {
   const [operationKey, setOperationKey] = useState<string | null>(searchParams.get('pending'));
   const activeWrite = useRef<ReturnType<typeof enqueueTimeWrite> | null>(null);
   const abandonedAttempts = useRef(new Set<string>());
-  const observedOperations = useRef(new Set<string>());
   const pending = pendingEntries.find(row => ownsOperation(row) && (row.localId === operationKey || (entryId && row.write && 'id' in row.write && row.write.id === entryId)));
-  useEffect(() => { if (pending) observedOperations.current.add(pending.localId); }, [pending]);
+  const unresolvedOperation = Boolean(operationKey && !pending);
+  const pendingCreateInLockedWeek = Boolean(pending && pending.syncErrorCode === 'WEEK_APPROVED' && operationOf(pending).operation === 'CREATE');
   const restoredCreate = useRef<string | null>(null);
   useEffect(() => {
     if (pending?.write?.operation !== 'CREATE' || restoredCreate.current === pending.localId) return;
@@ -251,6 +251,9 @@ function TimeEntryForm() {
   };
 
   const saveMutation = useMutation({
+    // The local journal must be written even while React Query is offline.
+    // dispatchTimeWrite below still waits for connectivity.
+    networkMode: 'always',
     mutationFn: async (data: any) => {
       const row = pending || activeWrite.current || enqueueTimeWrite(isEditMode
         ? { operation: 'UPDATE', id: entryId!, revision: baseRevision!, payload: data }
@@ -276,11 +279,24 @@ function TimeEntryForm() {
 
   useEffect(() => {
     // A background replay can confirm an earlier timed-out foreground save.
-    if (!operationKey || pending || !observedOperations.current.has(operationKey) || abandonedAttempts.current.has(operationKey)) return;
-    activeWrite.current = null;
-    setOperationKey(null); setHours(''); setNote(''); setStartTime(''); setEndTime('');
-    toast.success('Servern har bekräftat sparandet');
-    if (isEditMode) navigate(defaultReturnUrl);
+    if (!operationKey || pending || abandonedAttempts.current.has(operationKey)) return;
+    const terminal = pendingTerminal(operationKey);
+    if (terminal === 'acked') {
+      activeWrite.current = null; setOperationKey(null);
+      setHours(''); setNote(''); setStartTime(''); setEndTime('');
+      toast.success('Servern har bekräftat sparandet');
+      if (isEditMode) navigate(defaultReturnUrl);
+    } else if (terminal === 'reconciled') {
+      toast('Sparförsöket har avstämts manuellt. Ingen ny tidrad skickades.');
+      navigate(defaultReturnUrl);
+    } else if (terminal === 'discarded') {
+      activeWrite.current = null; setOperationKey(null);
+      toast.error('Sparandet avslutades utan en lokal serverkvittens. Kontrollera uppgifterna innan du sparar igen.');
+    } else {
+      // The list is only a projection. Missing storage is not a receipt or a
+      // safe reason to allocate a new CREATE key for the same filled form.
+      try { freshPendingEntry(operationKey); } catch { /* keep form blocked */ }
+    }
   }, [operationKey, pending, isEditMode, navigate, defaultReturnUrl]);
 
   const categoryLabels: Record<string, string> = {
@@ -310,6 +326,7 @@ function TimeEntryForm() {
   const selectedActivity = activities?.find((item) => item.id === activityId);
   const projectRequired = !selectedActivity || !['ABSENCE', 'INTERNAL'].includes(selectedActivity.category);
   const disabledReason = getDisabledReason([
+    [unresolvedOperation, 'Det tidigare sparförsöket saknar en lokal kvittens. Kontrollera det först.'],
     [!recipient, 'Kontrollera vem tiden gäller innan du sparar.'],
     [!validDateKey(date), 'Ange ett giltigt datum'],
     [!activityId, 'Välj aktivitet'],
@@ -336,7 +353,7 @@ function TimeEntryForm() {
   const copyUser = reportingForOther && !recipient?.active ? null : recipient;
   const pendingCopy = pendingEntries.some(row => ownsOperation(row) && row.write?.operation === 'COPY_DAY'
     && row.write.payload.date === date && row.write.payload.userId === copyUser?.id);
-  const copyBlocked = !validDateKey(date) ? 'Välj datum för att kopiera.' : pendingCopy ? 'En kopiering till den här dagen väntar på besked.'
+  const copyBlocked = unresolvedOperation ? 'Kontrollera det tidigare sparförsöket först.' : !validDateKey(date) ? 'Välj datum för att kopiera.' : pendingCopy ? 'En kopiering till den här dagen väntar på besked.'
     : !isOnline ? 'Anslut till nätet för att hämta rader att kopiera.'
     : !projects || !activities || !copyUser ? 'Kopiering kräver tillgängliga projekt, aktiviteter och en vald person.' : null;
 
@@ -402,11 +419,14 @@ function TimeEntryForm() {
           }}
         />}
 
+        {unresolvedOperation && <p role="alert" className="text-sm text-amber-800">Det tidigare sparförsöket saknar en lokal kvittens. Ändra inte webbläsarens lagring. Kontrollera tiden mot servern innan du rapporterar den på nytt.</p>}
         {pending && <TaskSection title="Sparandet ligger kvar på enheten">
           <p role="status" className="text-sm">{pending.syncError || 'Väntar på kvittens från servern. Skicka inte en ny kopia.'}</p>
           <div className="mt-3 flex flex-wrap gap-3">
-            {pending.retryable !== false && <Button type="button" disabled={!isOnline || isSaving} onClick={() => saveMutation.mutate({})}>Kontrollera sparandet</Button>}
-            {pending.retryable === false && !pending.mayHaveCommitted && <Button type="button" onClick={async () => {
+            {pending.retryable !== false && pending.syncErrorCode !== 'LEGACY_SYNC_REQUIRES_REVIEW' && <Button type="button" disabled={!isOnline || isSaving} onClick={() => saveMutation.mutate({})}>Kontrollera sparandet</Button>}
+            {pendingCreateInLockedWeek && <Button type="button" disabled={!isOnline || isSaving} onClick={() => saveMutation.mutate({})}>Kontrollera veckan och försök spara</Button>}
+            {!pendingCreateInLockedWeek && pending.retryable === false && (pending.mayHaveCommitted || pending.syncErrorCode === 'DISCARD_REQUIRES_REVIEW') && pending.syncErrorCode !== 'LEGACY_SYNC_REQUIRES_REVIEW' && <Button type="button" disabled={!isOnline || isSaving} onClick={() => saveMutation.mutate({})}>Kontrollera samma sparförsök</Button>}
+            {pending.retryable === false && !pending.mayHaveCommitted && !pendingCreateInLockedWeek && pending.syncErrorCode !== 'LEGACY_SYNC_REQUIRES_REVIEW' && <Button type="button" onClick={async () => {
               if (isEditMode) {
                 const result = await refetchExistingEntry();
                 if (!result.data || result.isError) return toast.error('Kunde inte hämta den senaste versionen. Dina uppgifter finns kvar.');
@@ -419,12 +439,14 @@ function TimeEntryForm() {
                 void queryClient.invalidateQueries({ queryKey: ['timeEntries', 'day', date] });
               }
               abandonedAttempts.current.add(pending.localId);
+              try { await discardPendingEntry(pending.localId, ownsOperation); }
+              catch (error) { abandonedAttempts.current.delete(pending.localId); return toast.error((error as Error).message); }
               activeWrite.current = null;
-              setOperationKey(null); removePendingEntries([pending.localId]);
+              setOperationKey(null);
             }}>{pending.syncErrorCode === 'WEEK_APPROVED' ? 'Kontrollera om veckan är upplåst' : 'Behåll mina uppgifter och hämta senaste version'}</Button>}
           </div>
         </TaskSection>}
-        <form onSubmit={handleSubmit} className={!pending && (!disabledReason || saved) ? "pb-16 lg:pb-4" : "pb-4"}><fieldset disabled={Boolean(pending) || isSaving} className="min-w-0">
+        <form onSubmit={handleSubmit} className={!pending && (!disabledReason || saved) ? "pb-16 lg:pb-4" : "pb-4"}><fieldset disabled={Boolean(pending) || unresolvedOperation || isSaving} className="min-w-0">
           <TaskSection className="time-entry-section space-y-4">
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               {canReportForOthers && (

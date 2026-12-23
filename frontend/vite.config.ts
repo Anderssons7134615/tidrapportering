@@ -54,6 +54,8 @@ export default defineConfig({
       },
     }),
   ],
+  // Match Node 22 conditional exports in SSR tests (React Router 7).
+  ssr: { resolve: { externalConditions: ['node', 'module-sync'] } },
   server: {
     port: 5173,
     proxy: {

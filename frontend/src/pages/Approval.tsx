@@ -85,6 +85,8 @@ export default function Approval() {
 
   const decisionMutation = useMutation({
     mutationFn: ({ lock, kind, entries, comment }: Decision & { comment: string }) => {
+      if (!useOfflineStore.getState().refresh()) throw new Error('Lokala tidsändringar kunde inte kontrolleras. Attesteringen stoppades.');
+      if (useOfflineStore.getState().pendingEntries.some(ownsOperation)) throw new Error('Synka sparade tidsändringar före beslut.');
       const reviewed = entries.map(({ id, revision }) => ({ id, revision }));
       return kind === 'approve' ? weekLocksApi.approve(lock.id, reviewed) : weekLocksApi.reject(lock.id, comment, reviewed);
     },
@@ -125,6 +127,7 @@ export default function Approval() {
   });
 
   const pendingTimeChanges = useOfflineStore(state => state.pendingEntries).some(ownsOperation);
+  const journalError = useOfflineStore(state => state.journalError);
   const pendingLocks = useMemo(() => weekLocks?.filter(lock => lock.status === 'SUBMITTED') || [], [weekLocks]);
   const processedLocks = weekLocks?.filter((lock) => lock.status !== 'SUBMITTED') || [];
   const pendingHours = pendingLocks.reduce((sum, lock) => sum + (lock.totalHours || 0), 0);
@@ -139,7 +142,8 @@ export default function Approval() {
   );
   const staleReason = 'Veckan har ändrats. Hämta den igen och kontrollera tidraderna.';
   const decisionBlock: ApprovalBlock | null =
-    pendingTimeChanges ? { label: 'Synka först', reason: 'Synka sparade tidsändringar och kontrollera veckan före beslut.' }
+    journalError ? { label: 'Kontrollera sparandet', reason: journalError }
+    : pendingTimeChanges ? { label: 'Synka först', reason: 'Synka sparade tidsändringar och kontrollera veckan före beslut.' }
     : !weekDetails || isWeekDetailsError || isFetchingDetails ? { label: 'Granska först', reason: 'Hämta och granska tidraderna innan du tar beslut.' }
     : staleDetails ? { label: 'Läs in igen', reason: staleReason }
     : !weekDetails.entries.length ? { label: 'Inga tidrader', reason: 'Veckan behöver innehålla tidrader för att kunna granskas.' }
@@ -219,6 +223,7 @@ export default function Approval() {
     return (
       <AppShell>
       {pendingTimeChanges && <p role="status" className="mb-4 text-sm text-amber-800">Sparade tidsändringar väntar på kvittens. Synka och kontrollera veckan innan du attesterar.</p>}
+      {journalError && <p role="alert" className="mb-4 text-sm text-amber-800">{journalError}</p>}
         <PageHeader title="Attestering" description="Veckor behöver kunna hämtas innan du kan granska eller attestera." />
         <QueryError
           title="Veckorna kunde inte hämtas"
@@ -232,6 +237,7 @@ export default function Approval() {
   return (
     <AppShell>
       {pendingTimeChanges && <p role="status" className="mb-4 text-sm text-amber-800">Sparade tidsändringar väntar på kvittens. Synka och kontrollera veckan innan du attesterar.</p>}
+      {journalError && <p role="alert" className="mb-4 text-sm text-amber-800">{journalError}</p>}
       <PageHeader
         title="Attestering"
         help="Granska veckor per anställd, hitta avvikelser och godkänn när allt stämmer."
