@@ -452,8 +452,13 @@ test('time form reads old cached projects during options failure and preserves u
   assert.equal(view.getByRole('textbox', { name: 'Antal timmar' }).value, '7,5');
   fireEvent.change(view.getByRole('textbox', { name: 'Antal timmar' }), { target: { value: '7,25' } });
   assert.equal(preset.getAttribute('aria-pressed'), 'false');
-  fireEvent.click(view.getByRole('button', { name: 'Spara tidrad' }));
-  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+  const { onlineManager } = await import('@tanstack/react-query');
+  onlineManager.setOnline(false);
+  try {
+    fireEvent.click(view.getByRole('button', { name: 'Spara tidrad' }));
+    await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+    assert.equal(JSON.parse(localStorage.getItem('tidapp-offline')).state.pendingEntries.length, 1);
+  } finally { onlineManager.setOnline(true); }
   const saved = offline.useOfflineStore.getState().pendingEntries[0];
   assert.equal(saved.hours, 7.25); assert.equal(saved.ownerUserId, 'u1'); assert.equal(saved.projectId, 'p1');
   assert.ok(requested.includes('/api/projects/options'));
@@ -923,6 +928,61 @@ test('an approved-week conflict keeps the persisted draft when recovery cannot u
   assert.equal(JSON.parse(localStorage.getItem('tidapp-offline')).state.pendingEntries[0].write.payload.hours, 7.25);
 });
 
+for (const uncertain of [false, true]) {
+  test('locked new row keeps exact pending draft through retry and reopen, uncertain=' + uncertain, async () => {
+    auth.useAuthStore.setState({ token: 'synthetic-test', user });
+    offline.useOfflineStore.setState({ isOnline: true });
+    const otherProject = { ...project, id: 'p2', code: '0043', name: 'Montageprojekt 2' };
+    const operation = { operation: 'CREATE', payload: { projectId: project.id, activityId: activity.id, userId: user.id, date: '2026-10-05', hours: 1, billable: true, note: 'Extra timme' } };
+    const pending = writes.enqueueTimeWrite(operation);
+    offline.useOfflineStore.getState().updateOperation(pending.localId, { retryable: false, mayHaveCommitted: uncertain, syncErrorCode: 'WEEK_APPROVED', syncError: 'Veckan är godkänd' });
+    const original = { id: 'e0', revision: 1, ...operation.payload, hours: 7, status: 'APPROVED' };
+    let locked = true;
+    const saved = new Map(), attempts = [];
+    const handler = (url, options) => {
+      if (url.pathname === '/api/projects/options') return [project, otherProject];
+      if (url.pathname === '/api/activities') return [activity];
+      if (url.pathname === '/api/users') return [user];
+      if (url.pathname === '/api/time-entries') return [original, ...saved.values()];
+      if (url.pathname === '/api/time-entries/operations') {
+        const request = JSON.parse(options.body); attempts.push(request);
+        assert.deepEqual(request, { ...operation, requestKey: pending.localId });
+        if (saved.has(request.requestKey)) return { requestKey: request.requestKey, operation: 'CREATE', outcome: 'REPLAYED', resultIds: [saved.get(request.requestKey).id] };
+        if (locked) return Response.json({ code: 'WEEK_APPROVED', error: 'Veckan är godkänd' }, { status: 409 });
+        saved.set(request.requestKey, { id: 'e1', revision: 1, ...request.payload });
+        return { requestKey: request.requestKey, operation: 'CREATE', outcome: 'CREATED', resultIds: ['e1'] };
+      }
+    };
+    const path = '/time-entry?pending=' + pending.localId;
+    let { view } = setup(TimeEntry, { path, handler });
+    const persisted = () => JSON.parse(localStorage.getItem('tidapp-offline')).state.pendingEntries;
+    const findCheck = v => v.findByRole('button', { name: /Kontrollera.*veckan/i });
+    assert.equal((await view.findByRole('textbox', { name: 'Antal timmar' })).value, '1');
+    fireEvent.click(await findCheck(view));
+    await waitFor(() => assert.equal(attempts.length, 1));
+    await waitFor(() => assert.equal(persisted()[0].attempts, 1));
+    assert.equal(saved.size, 0);
+    assert.equal(persisted().length, 1);
+    assert.equal(persisted()[0].localId, pending.localId);
+    assert.deepEqual(persisted()[0].write, operation);
+    assert.equal(persisted()[0].syncErrorCode, 'WEEK_APPROVED');
+    cleanup();
+    await offline.useOfflineStore.persist.rehydrate();
+    offline.useOfflineStore.setState({ isOnline: true });
+    ({ view } = setup(TimeEntry, { path, handler }));
+    assert.equal((await view.findByRole('textbox', { name: 'Antal timmar' })).value, '1');
+    locked = false;
+    fireEvent.click(await findCheck(view));
+    await waitFor(() => assert.equal(persisted().length, 0));
+    assert.equal(attempts.length, 2);
+    assert.equal(saved.size, 1);
+    assert.equal(saved.get(pending.localId).projectId, project.id);
+    assert.equal(saved.get(pending.localId).userId, user.id);
+    assert.equal(saved.get(pending.localId).date, operation.payload.date);
+    assert.equal(saved.get(pending.localId).hours + original.hours, 8);
+  });
+}
+
 test('unlocked weeks are labelled as unlocked and cannot be unlocked again', async () => {
   const { view } = setup(Approval, { path: '/approval', handler: url => {
     if (url.pathname === '/api/week-locks') return [{ id: 'w1', userId: 'u2', user: { id: 'u2', name: 'Testkollega' }, status: 'DRAFT', weekStartDate: '2026-10-05', totalHours: 40 }];
@@ -1022,11 +1082,35 @@ test('vacation confirmation and saved operation use the same person and week', a
   fireEvent.click(await view.findByRole('button', { name: 'Rapportera hel vecka' }));
   const dialog = view.getByRole('dialog');
   assert.match(dialog.textContent, /Sara Lind/);
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Rapportera 40 h' }));
-  await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+  const { onlineManager } = await import('@tanstack/react-query');
+  onlineManager.setOnline(false);
+  try {
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Rapportera 40 h' }));
+    await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+    assert.equal(JSON.parse(localStorage.getItem('tidapp-offline')).state.pendingEntries.length, 1);
+  } finally { onlineManager.setOnline(true); }
   assert.deepEqual(offline.useOfflineStore.getState().pendingEntries[0].write, {
     operation: 'WEEK_VACATION', payload: { weekStart: '2026-10-05', userId: 'u2', hoursPerDay: 8 },
   });
+});
+
+test('confirmed deletion is journaled while React Query is offline', async () => {
+  offline.useOfflineStore.setState({ isOnline: false });
+  const entry = { id: 'e1', userId: user.id, revision: 1, date: '2026-10-06', hours: 7.25, project, activity, status: 'DRAFT' };
+  const { view } = setup(WeekView, { path: '/week?date=2026-10-05', handler: url => {
+    assert.equal(url.pathname, '/api/time-entries/week/2026-10-05');
+    return { entries: [entry], summary: { totalHours: 7.25 }, weekLock: null };
+  } });
+  fireEvent.click(await view.findByRole('button', { name: 'Ta bort tidrad' }));
+  const { onlineManager } = await import('@tanstack/react-query');
+  onlineManager.setOnline(false);
+  try {
+    fireEvent.click(within(view.getByRole('dialog')).getByRole('button', { name: 'Ta bort', exact: true }));
+    await waitFor(() => assert.equal(offline.useOfflineStore.getState().pendingEntries.length, 1));
+    const [persisted] = JSON.parse(localStorage.getItem('tidapp-offline')).state.pendingEntries;
+    assert.equal(persisted.ownerUserId, user.id);
+    assert.deepEqual(persisted.write, { operation: 'DELETE', id: entry.id, revision: entry.revision });
+  } finally { onlineManager.setOnline(true); }
 });
 
 test('a week with missing or mismatched identity cannot be mistaken for my own week', async () => {

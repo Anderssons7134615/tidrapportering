@@ -195,6 +195,7 @@ function WeekContent() {
   });
 
   const deleteMutation = useMutation({
+    networkMode: 'always', // Persist the confirmed operation locally before connectivity returns.
     mutationFn: (entry: TimeEntry) => saveTimeWrite({ operation: 'DELETE', id: entry.id, revision: entry.revision }),
     onSuccess: (ack) => {
       setPendingDelete(null);
@@ -209,6 +210,7 @@ function WeekContent() {
   });
 
   const vacationMutation = useMutation({
+    networkMode: 'always', // Persist the confirmed operation locally before connectivity returns.
     mutationFn: ({ hoursPerDay, userId }: { hoursPerDay: number; userId: string }) => saveTimeWrite({ operation: 'WEEK_VACATION', payload: {
       weekStart: weekStartStr,
       hoursPerDay,

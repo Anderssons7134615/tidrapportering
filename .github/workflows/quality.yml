@@ -41,3 +41,11 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: Install Chromium for offline browser tests
+        if: matrix.component == 'frontend'
+        run: npx playwright install --with-deps --only-shell chromium
+
+      - name: Test offline time reporting in a real browser
+        if: matrix.component == 'frontend'
+        run: npm run test:browser

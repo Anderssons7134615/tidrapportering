@@ -9,7 +9,7 @@ import toast from 'react-hot-toast';
 import { activitiesApi, projectsApi, timeEntriesApi, usersApi } from '../services/api';
 import { useAuthStore } from '../stores/authStore';
 import { useOfflineStore } from '../stores/offlineStore';
-import { enqueueTimeWrite, dispatchTimeWrite, ownsOperation } from '../services/timeWriteQueue';
+import { enqueueTimeWrite, dispatchTimeWrite, ownsOperation, operationOf } from '../services/timeWriteQueue';
 import { useHaptic } from '../hooks/useHaptic';
 import { AppShell, Button, DataList, DataRow, FormField, TaskSection } from '../components/ui/design';
 import { QueryError } from '../components/ui/QueryError';
@@ -100,6 +100,7 @@ function TimeEntryForm() {
   const abandonedAttempts = useRef(new Set<string>());
   const observedOperations = useRef(new Set<string>());
   const pending = pendingEntries.find(row => ownsOperation(row) && (row.localId === operationKey || (entryId && row.write && 'id' in row.write && row.write.id === entryId)));
+  const pendingCreateInLockedWeek = Boolean(pending && pending.syncErrorCode === 'WEEK_APPROVED' && operationOf(pending).operation === 'CREATE');
   useEffect(() => { if (pending) observedOperations.current.add(pending.localId); }, [pending]);
   const restoredCreate = useRef<string | null>(null);
   useEffect(() => {
@@ -251,6 +252,9 @@ function TimeEntryForm() {
   };
 
   const saveMutation = useMutation({
+    // The local journal must be written even while React Query is offline.
+    // dispatchTimeWrite below still waits for connectivity.
+    networkMode: 'always',
     mutationFn: async (data: any) => {
       const row = pending || activeWrite.current || enqueueTimeWrite(isEditMode
         ? { operation: 'UPDATE', id: entryId!, revision: baseRevision!, payload: data }
@@ -406,7 +410,8 @@ function TimeEntryForm() {
           <p role="status" className="text-sm">{pending.syncError || 'Väntar på kvittens från servern. Skicka inte en ny kopia.'}</p>
           <div className="mt-3 flex flex-wrap gap-3">
             {pending.retryable !== false && <Button type="button" disabled={!isOnline || isSaving} onClick={() => saveMutation.mutate({})}>Kontrollera sparandet</Button>}
-            {pending.retryable === false && !pending.mayHaveCommitted && <Button type="button" onClick={async () => {
+            {pendingCreateInLockedWeek && <Button type="button" disabled={!isOnline || isSaving} onClick={() => saveMutation.mutate({})}>Kontrollera veckan och försök spara</Button>}
+            {pending.retryable === false && !pending.mayHaveCommitted && !pendingCreateInLockedWeek && <Button type="button" onClick={async () => {
               if (isEditMode) {
                 const result = await refetchExistingEntry();
                 if (!result.data || result.isError) return toast.error('Kunde inte hämta den senaste versionen. Dina uppgifter finns kvar.');
